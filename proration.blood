@@ -1,0 +1,121 @@
+namespace blood_billing
+
+const MAX_SIGNED_DIFF: u64 = 9_223_372_036_854_775_807u64
+
+/// Exact mid-period plan-change proration breakdown in integer minor units.
+/// Guarantees exact conservation on both plans:
+/// - `prorate_amount(old_amount, elapsed_secs, total_period_secs) + unused_credit == old_amount`
+/// - `prorate_amount(new_amount, elapsed_secs, total_period_secs) + new_charge == new_amount`
+@derive(Copy, Eq, Show)
+pub struct ProrationResult {
+    pub unused_credit: u64
+    pub new_charge: u64
+    pub net_due_signed: i64
+    pub is_credit: bool
+}
+
+/// Checked `u64` multiplication using `std.u64.mul_hi`.
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { Error } {
+    if std.u64.mul_hi(a, b) != 0 {
+        fail Error.ArithmeticOverflow
+    }
+    a.wrapping_mul(b)
+}
+
+/// Exact 128-bit widening division `(a * b) / d` and `(a * b) % d` via `std.u64.mul_hi`.
+/// Rejects `d == 0` with `Error.InvalidPeriod` and quotients exceeding `u64::MAX` with `Error.ArithmeticOverflow`.
+pub fn mul_divmod_u64(a: u64, b: u64, d: u64) -> (u64, u64) fails { Error } {
+    if d == 0 {
+        fail Error.InvalidPeriod
+    }
+    let hi: u64 = std.u64.mul_hi(a, b)
+    let lo: u64 = a.wrapping_mul(b)
+    if hi >= d {
+        fail Error.ArithmeticOverflow
+    }
+    let rem: u64 = hi
+    let q: u64 = 0
+    for i in 0..64 {
+        let shift: u64 = 63 - i
+        let top_bit: u64 = rem >> 63
+        let next_bit: u64 = (lo >> shift) & 1
+        rem = ((rem & 0x7FFF_FFFF_FFFF_FFFFu64) << 1) | next_bit
+        if top_bit == 1 {
+            rem = std.u64.MAX - (d - 1 - rem)
+            q |= 1u64 << shift
+        } else if rem >= d {
+            rem -= d
+            q |= 1u64 << shift
+        }
+    }
+    (q, rem)
+}
+
+/// Exact 128-bit widening `(a * b) / d` with integer half-up rounding (`2 * rem >= d`).
+pub fn mul_div_round_half_up_u64(a: u64, b: u64, d: u64) -> u64 fails { Error } {
+    let (q, rem) = mul_divmod_u64(a, b, d)?
+    if rem >= d - rem {
+        q.checked_add(1) catch { _ => fail Error.ArithmeticOverflow }
+    } else {
+        q
+    }
+}
+
+/// Computes the exact integer elapsed portion `floor((period_amount * elapsed_secs) / total_period_secs)`
+/// using checked 128-bit widening arithmetic via `std.u64.mul_hi`.
+/// Rejects `total_period_secs == 0` and `elapsed_secs > total_period_secs`.
+pub fn prorate_amount(
+    period_amount: u64,
+    elapsed_secs: u64,
+    total_period_secs: u64,
+) -> u64 fails { Error } {
+    if total_period_secs == 0 {
+        fail Error.InvalidPeriod
+    }
+    if elapsed_secs > total_period_secs {
+        fail Error.ElapsedExceedsPeriod
+    }
+    let (q, _) = mul_divmod_u64(period_amount, elapsed_secs, total_period_secs)?
+    q
+}
+
+/// Computes a mid-period plan change from `old_amount` to `new_amount` after `elapsed_secs`
+/// of a `total_period_secs` billing period.
+///
+/// Exact conservation holds for every denominator:
+/// `prorate_amount(old_amount, elapsed_secs, total_period_secs) + res.unused_credit == old_amount`.
+/// Same-plan switches (`old_amount == new_amount`) always settle to `net_due_signed == 0`.
+pub fn compute_plan_change(
+    old_amount: u64,
+    new_amount: u64,
+    elapsed_secs: u64,
+    total_period_secs: u64,
+) -> ProrationResult fails { Error } {
+    let used_old: u64 = prorate_amount(old_amount, elapsed_secs, total_period_secs)?
+    let used_new: u64 = prorate_amount(new_amount, elapsed_secs, total_period_secs)?
+    let unused_credit: u64 = old_amount - used_old
+    let new_charge: u64 = new_amount - used_new
+    if new_charge >= unused_credit {
+        let diff: u64 = new_charge - unused_credit
+        if diff > MAX_SIGNED_DIFF {
+            fail Error.ArithmeticOverflow
+        }
+        ProrationResult {
+            unused_credit,
+            new_charge,
+            net_due_signed: diff.to_i64(),
+            is_credit: false,
+        }
+    } else {
+        let diff: u64 = unused_credit - new_charge
+        if diff > MAX_SIGNED_DIFF {
+            fail Error.ArithmeticOverflow
+        }
+        ProrationResult {
+            unused_credit,
+            new_charge,
+            net_due_signed: 0i64 - diff.to_i64(),
+            is_credit: true,
+        }
+    }
+}

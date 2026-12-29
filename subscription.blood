@@ -1,0 +1,310 @@
+namespace blood_billing
+
+/// Recoverable domain and arithmetic errors returned by `blood_billing`.
+@derive(Copy, Eq, Hash, Show)
+pub enum Error {
+    InvalidTimestamp
+    InvalidPeriod
+    InvalidTransition
+    TrialNotEnded
+    InvalidDunningPolicy
+    ElapsedExceedsPeriod
+    EmptyTiers
+    InvalidTierOrder
+    UnboundedTierNotLast
+    LastTierMustBeUnbounded
+    InvalidDiscountBps
+    InvalidTaxRateBps
+    InvalidAccountId
+    ArithmeticOverflow
+}
+
+/// Deterministic lifecycle state of a recurring subscription.
+@derive(Copy, Eq, Hash, Show)
+pub enum SubStatus {
+    Trialing
+    Active
+    PastDue
+    Paused
+    Canceled
+}
+
+/// Deterministic retry schedule and exhaustion policy for failed renewals.
+@derive(Eq, Show)
+pub struct DunningPolicy {
+    pub retry_delays_secs: Vec<u64>
+    pub max_attempts: u32
+    pub cancel_on_exhaust: bool
+}
+
+/// Pure, explicit-clock subscription state record.
+@derive(Eq, Show)
+pub struct Subscription {
+    pub id: u64
+    pub status: SubStatus
+    pub current_period_start: u64
+    pub current_period_end: u64
+    pub period_secs: u64
+    pub trial_end_unix: Option<u64>
+    pub dunning_attempts: u32
+    pub next_retry_unix: Option<u64>
+    pub paused_at_unix: Option<u64>
+    pub canceled_at_unix: Option<u64>
+}
+
+/// Validates a `DunningPolicy`: requires `max_attempts > 0`, at least one retry delay,
+/// and strictly positive retry delays so every scheduled retry advances time.
+pub fn validate_dunning_policy(policy: DunningPolicy) fails { Error } {
+    if policy.max_attempts == 0u32 || policy.retry_delays_secs.is_empty() {
+        fail Error.InvalidDunningPolicy
+    }
+    for i in 0..policy.retry_delays_secs.len() {
+        if policy.retry_delays_secs[i] == 0 {
+            fail Error.InvalidDunningPolicy
+        }
+    }
+}
+
+/// Creates a new `Active` subscription starting at `now_unix` with billing interval `period_secs`.
+pub fn Subscription.new_active(id: u64, now_unix: u64, period_secs: u64) -> Subscription fails { Error } {
+    if now_unix == 0 {
+        fail Error.InvalidTimestamp
+    }
+    if period_secs == 0 {
+        fail Error.InvalidPeriod
+    }
+    let period_end: u64 = now_unix.checked_add(period_secs) catch { _ => fail Error.ArithmeticOverflow }
+    Subscription {
+        id,
+        status: SubStatus.Active,
+        current_period_start: now_unix,
+        current_period_end: period_end,
+        period_secs,
+        trial_end_unix: .None,
+        dunning_attempts: 0u32,
+        next_retry_unix: .None,
+        paused_at_unix: .None,
+        canceled_at_unix: .None,
+    }
+}
+
+/// Creates a new `Trialing` subscription starting at `now_unix` with `trial_secs` trial duration
+/// and subsequent billing interval `period_secs`.
+pub fn Subscription.new_trialing(
+    id: u64,
+    now_unix: u64,
+    trial_secs: u64,
+    period_secs: u64,
+) -> Subscription fails { Error } {
+    if now_unix == 0 {
+        fail Error.InvalidTimestamp
+    }
+    if trial_secs == 0 || period_secs == 0 {
+        fail Error.InvalidPeriod
+    }
+    let trial_end: u64 = now_unix.checked_add(trial_secs) catch { _ => fail Error.ArithmeticOverflow }
+    Subscription {
+        id,
+        status: SubStatus.Trialing,
+        current_period_start: now_unix,
+        current_period_end: trial_end,
+        period_secs,
+        trial_end_unix: .Some(trial_end),
+        dunning_attempts: 0u32,
+        next_retry_unix: .None,
+        paused_at_unix: .None,
+        canceled_at_unix: .None,
+    }
+}
+
+/// Transitions a `Trialing` subscription into `Active` once `now_unix >= trial_end_unix`.
+pub fn transition_trial_end(sub: Subscription, now_unix: u64) -> Subscription fails { Error } {
+    if now_unix == 0 {
+        fail Error.InvalidTimestamp
+    }
+    if sub.status != SubStatus.Trialing {
+        fail Error.InvalidTransition
+    }
+    let trial_end: u64 = sub.trial_end_unix ?? fail Error.InvalidTransition
+    if now_unix < trial_end {
+        fail Error.TrialNotEnded
+    }
+    if sub.period_secs == 0 {
+        fail Error.InvalidPeriod
+    }
+    let next_end: u64 = now_unix.checked_add(sub.period_secs) catch { _ => fail Error.ArithmeticOverflow }
+    Subscription {
+        id: sub.id,
+        status: SubStatus.Active,
+        current_period_start: now_unix,
+        current_period_end: next_end,
+        period_secs: sub.period_secs,
+        trial_end_unix: .None,
+        dunning_attempts: 0u32,
+        next_retry_unix: .None,
+        paused_at_unix: .None,
+        canceled_at_unix: .None,
+    }
+}
+
+/// Records a successful billing payment for an `Active` or `PastDue` subscription,
+/// advancing the billing period and resetting dunning state.
+/// Rejects `Trialing`, `Paused` (must resume first), and terminal `Canceled`.
+pub fn record_payment_succeeded(sub: Subscription, now_unix: u64) -> Subscription fails { Error } {
+    if now_unix == 0 {
+        fail Error.InvalidTimestamp
+    }
+    if sub.status != SubStatus.Active && sub.status != SubStatus.PastDue {
+        fail Error.InvalidTransition
+    }
+    if sub.period_secs == 0 {
+        fail Error.InvalidPeriod
+    }
+    let next_end: u64 = now_unix.checked_add(sub.period_secs) catch { _ => fail Error.ArithmeticOverflow }
+    Subscription {
+        id: sub.id,
+        status: SubStatus.Active,
+        current_period_start: now_unix,
+        current_period_end: next_end,
+        period_secs: sub.period_secs,
+        trial_end_unix: .None,
+        dunning_attempts: 0u32,
+        next_retry_unix: .None,
+        paused_at_unix: .None,
+        canceled_at_unix: .None,
+    }
+}
+
+/// Records a failed billing attempt for an `Active` or `PastDue` subscription,
+/// deterministically computing `next_retry_unix` from `policy` or exhausting dunning
+/// (transitioning to terminal `Canceled` when `policy.cancel_on_exhaust` is true).
+pub fn record_payment_failed(
+    sub: Subscription,
+    policy: DunningPolicy,
+    now_unix: u64,
+) -> Subscription fails { Error } {
+    if now_unix == 0 {
+        fail Error.InvalidTimestamp
+    }
+    if sub.status != SubStatus.Active && sub.status != SubStatus.PastDue {
+        fail Error.InvalidTransition
+    }
+    validate_dunning_policy(policy)?
+    let attempts: u32 = sub.dunning_attempts.checked_add(1u32) catch { _ => fail Error.ArithmeticOverflow }
+    if attempts >= policy.max_attempts {
+        if policy.cancel_on_exhaust {
+            return Subscription {
+                id: sub.id,
+                status: SubStatus.Canceled,
+                current_period_start: sub.current_period_start,
+                current_period_end: sub.current_period_end,
+                period_secs: sub.period_secs,
+                trial_end_unix: .None,
+                dunning_attempts: attempts,
+                next_retry_unix: .None,
+                paused_at_unix: .None,
+                canceled_at_unix: .Some(now_unix),
+            }
+        }
+        return Subscription {
+            id: sub.id,
+            status: SubStatus.PastDue,
+            current_period_start: sub.current_period_start,
+            current_period_end: sub.current_period_end,
+            period_secs: sub.period_secs,
+            trial_end_unix: .None,
+            dunning_attempts: attempts,
+            next_retry_unix: .None,
+            paused_at_unix: .None,
+            canceled_at_unix: .None,
+        }
+    }
+    let idx: u64 = (attempts - 1u32).to_u64()
+    let last_idx: u64 = policy.retry_delays_secs.len() - 1
+    let chosen: u64 = std.num.min(idx, last_idx)
+    let delay: u64 = policy.retry_delays_secs[chosen]
+    let retry_at: u64 = now_unix.checked_add(delay) catch { _ => fail Error.ArithmeticOverflow }
+    Subscription {
+        id: sub.id,
+        status: SubStatus.PastDue,
+        current_period_start: sub.current_period_start,
+        current_period_end: sub.current_period_end,
+        period_secs: sub.period_secs,
+        trial_end_unix: .None,
+        dunning_attempts: attempts,
+        next_retry_unix: .Some(retry_at),
+        paused_at_unix: .None,
+        canceled_at_unix: .None,
+    }
+}
+
+/// Pauses an `Active` or `PastDue` subscription, clearing any scheduled retry timer.
+/// Rejects `Trialing`, already `Paused`, and terminal `Canceled`.
+pub fn pause(sub: Subscription, now_unix: u64) -> Subscription fails { Error } {
+    if now_unix == 0 {
+        fail Error.InvalidTimestamp
+    }
+    if sub.status != SubStatus.Active && sub.status != SubStatus.PastDue {
+        fail Error.InvalidTransition
+    }
+    Subscription {
+        id: sub.id,
+        status: SubStatus.Paused,
+        current_period_start: sub.current_period_start,
+        current_period_end: sub.current_period_end,
+        period_secs: sub.period_secs,
+        trial_end_unix: .None,
+        dunning_attempts: sub.dunning_attempts,
+        next_retry_unix: .None,
+        paused_at_unix: .Some(now_unix),
+        canceled_at_unix: .None,
+    }
+}
+
+/// Resumes a `Paused` subscription into `Active`, starting a fresh billing period at `now_unix`.
+pub fn resume(sub: Subscription, now_unix: u64) -> Subscription fails { Error } {
+    if now_unix == 0 {
+        fail Error.InvalidTimestamp
+    }
+    if sub.status != SubStatus.Paused {
+        fail Error.InvalidTransition
+    }
+    if sub.period_secs == 0 {
+        fail Error.InvalidPeriod
+    }
+    let next_end: u64 = now_unix.checked_add(sub.period_secs) catch { _ => fail Error.ArithmeticOverflow }
+    Subscription {
+        id: sub.id,
+        status: SubStatus.Active,
+        current_period_start: now_unix,
+        current_period_end: next_end,
+        period_secs: sub.period_secs,
+        trial_end_unix: .None,
+        dunning_attempts: 0u32,
+        next_retry_unix: .None,
+        paused_at_unix: .None,
+        canceled_at_unix: .None,
+    }
+}
+
+/// Permanently cancels a non-canceled subscription. `Canceled` is terminal and rejects re-cancellation.
+pub fn cancel(sub: Subscription, now_unix: u64) -> Subscription fails { Error } {
+    if now_unix == 0 {
+        fail Error.InvalidTimestamp
+    }
+    if sub.status == SubStatus.Canceled {
+        fail Error.InvalidTransition
+    }
+    Subscription {
+        id: sub.id,
+        status: SubStatus.Canceled,
+        current_period_start: sub.current_period_start,
+        current_period_end: sub.current_period_end,
+        period_secs: sub.period_secs,
+        trial_end_unix: .None,
+        dunning_attempts: sub.dunning_attempts,
+        next_retry_unix: .None,
+        paused_at_unix: .None,
+        canceled_at_unix: .Some(now_unix),
+    }
+}

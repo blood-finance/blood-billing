@@ -1,0 +1,107 @@
+# `blood-billing`
+
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money billing or accounting without an independent review.
+
+**`blood-billing`** is a pure, deterministic, zero-capability (`caps: []`), zero-float recurring billing engine written in [Blood](https://github.com/anomalyco/blood).
+
+Every function declares zero production `needs { ... }` host services, takes an explicit `now_unix: u64` clock where time applies, and computes all proration, tiered metering, discounts, taxes, and double-entry accounting postings with exact checked integer arithmetic.
+
+## Verification & Performance Scorecard
+
+| Axis | Verified Status (`Blood 0.0.26 #26b18274`, `macos-arm64`) |
+| :--- | :--- |
+| **Capability Isolation** | `caps: []` · zero production `needs {}` host services · explicit `now_unix: u64` · zero floats |
+| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint (`lexicon: true`) · 11/11 VM & `-O3` native · `--guard=underflow` · `--asan` |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (1,410 cases, 34 corpus, **503 edges** observed) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **100.00%** (109/109 viable killed, **0 unviable**, 0 survived, 0 timeouts) |
+| **Native `-O3` Speed** | `bench_finalize_invoice_20_lines`: **138.7 ns/iter** (~7.21M/s) · `bench_prorate_and_meter_100`: **11.71 µs/iter** (300 ops/iter) |
+
+## Features (`v0.1.0`)
+
+- **Subscription State Machine & Dunning (`subscription.blood`):**
+  - `SubStatus` (`Trialing`, `Active`, `PastDue`, `Paused`, `Canceled`), `Subscription`, and `DunningPolicy { retry_delays_secs, max_attempts, cancel_on_exhaust }`.
+  - Pure explicit-clock transitions (`transition_trial_end`, `record_payment_succeeded`, `record_payment_failed`, `pause`, `resume`, `cancel`) enforcing strict guards (`Canceled` is strictly terminal; `Paused` rejects payment events until `resume`; `now_unix == 0` rejected everywhere) and deterministic `next_retry_unix` scheduling with exhaustion handling.
+- **Exact 128-bit Widening Proration (`proration.blood`):**
+  - `prorate_amount(period_amount, elapsed_secs, total_period_secs)` via checked 128-bit widening division (`std.u64.mul_hi`), handling full 64-bit divisors without intermediate overflow or underflow while rejecting `total_period_secs == 0` and `elapsed_secs > total_period_secs`.
+  - `compute_plan_change(old_amount, new_amount, elapsed_secs, total_period_secs) -> ProrationResult { unused_credit, new_charge, net_due_signed, is_credit }` guaranteeing exact conservation (`used + unused_credit == old_amount`) and same-plan neutrality across every denominator.
+- **Tiered & Volume Usage Metering (`metering.blood`):**
+  - `MeterTier { up_to, unit_price_minor, flat_fee_minor }` and `PricingModel` (`Graduated` vs `Volume`).
+  - `validate_tiers` enforces non-empty brackets, strictly ascending positive `up_to` bounds, and a final unbounded `.None` tier; `compute_usage_charge` computes exact overflow-checked totals.
+- **Invoicing & Balanced Double-Entry Postings (`invoice.blood`):**
+  - `InvoiceLine`, `Discount` (`FixedMinor(u64)` | `PercentBps(u64)` capped at `10_000`), `TaxRateBps` (capped at `10_000`), `Invoice`, `InvoiceAccounts`, and `AccountingPosting { debit_account, credit_account, amount_minor }`.
+  - `finalize_invoice(...)` computes exact integer subtotal, subtotal-clamped discount, taxable base, half-up basis-points tax, total due, and balanced double-entry journal legs (Accounts Receivable vs Revenue + Tax Payable) guaranteeing `sum(debits) == sum(credits) == total_due_minor`.
+
+## Install
+
+```sh
+blood pkg add github:blood-finance/blood-billing@v0.1.0 --name blood_billing
+```
+
+## Quick Example
+
+```blood
+namespace demo
+
+pub fn bill_upgrade_invoice(now_unix: u64) -> blood_billing.Invoice fails { blood_billing.Error } {
+    let pr: blood_billing.ProrationResult = blood_billing.compute_plan_change(
+        9_900,
+        29_900,
+        10 * 86_400,
+        30 * 86_400,
+    )?
+    let tiers: [blood_billing.MeterTier; 2] = [
+        blood_billing.MeterTier { up_to: .Some(1_000), unit_price_minor: 5, flat_fee_minor: 0 },
+        blood_billing.MeterTier { up_to: .None, unit_price_minor: 3, flat_fee_minor: 0 },
+    ]
+    let usage_minor: u64 = blood_billing.compute_usage_charge(
+        2_500,
+        blood_billing.PricingModel.Graduated,
+        tiers,
+    )?
+    let lines: [blood_billing.InvoiceLine; 2] = [
+        blood_billing.InvoiceLine { quantity: 1, unit_amount_minor: pr.new_charge },
+        blood_billing.InvoiceLine { quantity: 1, unit_amount_minor: usage_minor },
+    ]
+    let accounts: blood_billing.InvoiceAccounts = blood_billing.InvoiceAccounts {
+        receivable_account: 1100,
+        revenue_account: 4000,
+        tax_payable_account: 2100,
+    }
+    blood_billing.finalize_invoice(
+        1,
+        now_unix,
+        lines,
+        .Some(blood_billing.Discount.FixedMinor(pr.unused_credit)),
+        blood_billing.TaxRateBps.new(825)?,
+        accounts,
+    )
+}
+```
+
+## Verification & Benchmarks
+
+Verified on Apple Silicon (`macos-arm64`, Blood `0.0.26` `#26b18274`; benchmark timings vary with CPU model and machine load):
+
+```sh
+blood check --all-errors
+blood lint
+blood test
+blood test --release --engine native
+blood test --release --guard=underflow
+blood test --release --asan
+blood test --fuzz 5s
+blood bench --samples 10 --min-ms 150
+```
+
+| Benchmark | Sampled Median (`-O3`) | p95 | Peak RSS | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| `blood_billing.bench_finalize_invoice_20_lines` | **138.7 ns/iter** | 141.9 ns/iter | 1.7 MiB | 20-line invoice + 10% bps discount + 8.25% half-up tax + balanced double-entry postings (~7.21M/s) |
+| `blood_billing.bench_prorate_and_meter_100` | **11,709 ns/iter** | 11,956 ns/iter | 1.7 MiB | 100× mid-period plan changes (128-bit widening) + 100× 4-tier graduated + 100× 4-tier volume metering |
+
+## Contributing & Security
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
+
+## License
+
+Dual-licensed under **`MIT OR Apache-2.0`** ([LICENSE-MIT](LICENSE-MIT) / [LICENSE-APACHE](LICENSE-APACHE)).

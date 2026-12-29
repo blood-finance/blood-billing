@@ -1,0 +1,106 @@
+namespace blood_billing
+
+/// Usage metering pricing model across tier brackets.
+@derive(Copy, Eq, Hash, Show)
+pub enum PricingModel {
+    /// Each tier prices only the units falling within that tier's bracket, summing flat fees per entered tier.
+    Graduated
+    /// All units are priced at the single bracket containing the total usage volume.
+    Volume
+}
+
+/// Single usage pricing tier in minor currency units.
+/// Bounded tiers specify `up_to: .Some(n)` with strictly ascending `n > 0`;
+/// the final tier must specify `up_to: .None` (unbounded).
+@derive(Copy, Eq, Show)
+pub struct MeterTier {
+    pub up_to: Option<u64>
+    pub unit_price_minor: u64
+    pub flat_fee_minor: u64
+}
+
+/// Validates a metering tier schedule:
+/// - Non-empty (`EmptyTiers`)
+/// - All tiers except the last have `up_to: .Some(n)` (`UnboundedTierNotLast`)
+/// - Final tier has `up_to: .None` (`LastTierMustBeUnbounded`)
+/// - Bounded `up_to` values are strictly positive and strictly ascending (`InvalidTierOrder`)
+pub fn validate_tiers(tiers: [MeterTier]) fails { Error } {
+    if tiers.len() == 0 {
+        fail Error.EmptyTiers
+    }
+    let prev_up_to: u64 = 0
+    for i in 0..tiers.len() {
+        let is_last: bool = i + 1 == tiers.len()
+        match tiers[i].up_to {
+            .None => {
+                if !is_last {
+                    fail Error.UnboundedTierNotLast
+                }
+            }
+            .Some(bound) => {
+                if is_last {
+                    fail Error.LastTierMustBeUnbounded
+                }
+                if bound <= prev_up_to {
+                    fail Error.InvalidTierOrder
+                }
+                prev_up_to = bound
+            }
+        }
+    }
+}
+
+/// Computes the exact overflow-checked total usage charge in integer minor units.
+/// Always validates `tiers` first; returns `0` when `units == 0`.
+pub fn compute_usage_charge(
+    units: u64,
+    model: PricingModel,
+    tiers: [MeterTier],
+) -> u64 fails { Error } {
+    validate_tiers(tiers)?
+    if units == 0 {
+        return 0
+    }
+    match model {
+        PricingModel.Graduated => compute_graduated(units, tiers)?
+        PricingModel.Volume => compute_volume(units, tiers)?
+    }
+}
+
+priv fn compute_graduated(units: u64, tiers: [MeterTier]) -> u64 fails { Error } {
+    let total: u64 = 0
+    let prev_bound: u64 = 0
+    for i in 0..tiers.len() {
+        if units <= prev_bound {
+            break
+        }
+        let tier: MeterTier = tiers[i]
+        let tier_units: u64 = match tier.up_to {
+            .Some(bound) => {
+                let cap: u64 = std.num.min(units, bound)
+                let span: u64 = cap - prev_bound
+                prev_bound = bound
+                span
+            }
+            .None => units - prev_bound
+        }
+        let unit_cost: u64 = checked_mul_u64(tier_units, tier.unit_price_minor)?
+        let tier_cost: u64 = unit_cost.checked_add(tier.flat_fee_minor) catch { _ => fail Error.ArithmeticOverflow }
+        total = total.checked_add(tier_cost) catch { _ => fail Error.ArithmeticOverflow }
+    }
+    total
+}
+
+priv fn compute_volume(units: u64, tiers: [MeterTier]) -> u64 fails { Error } {
+    let chosen: MeterTier = tiers[tiers.len() - 1]
+    for i in 0..tiers.len() {
+        if tiers[i].up_to is .Some(bound) {
+            if units <= bound {
+                chosen = tiers[i]
+                break
+            }
+        }
+    }
+    let unit_cost: u64 = checked_mul_u64(units, chosen.unit_price_minor)?
+    unit_cost.checked_add(chosen.flat_fee_minor) catch { _ => fail Error.ArithmeticOverflow }
+}

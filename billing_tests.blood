@@ -1,0 +1,921 @@
+namespace blood_billing
+
+const DAY_SECS: u64 = 86_400
+const MONTH_30_SECS: u64 = 30 * DAY_SECS
+const BASE_NOW: u64 = 1_700_000_000
+
+priv fn standard_policy(max_attempts: u32, cancel_on_exhaust: bool) -> DunningPolicy {
+    DunningPolicy {
+        retry_delays_secs: [3_600, 86_400, 259_200],
+        max_attempts,
+        cancel_on_exhaust,
+    }
+}
+
+priv fn standard_accounts() -> InvoiceAccounts {
+    InvoiceAccounts {
+        receivable_account: 1100,
+        revenue_account: 4000,
+        tax_payable_account: 2100,
+    }
+}
+
+priv fn assert_balanced_invoice(inv: Invoice, accounts: InvoiceAccounts) fails { Error } {
+    assert inv.discount_minor <= inv.subtotal_minor
+    assert inv.taxable_base_minor == inv.subtotal_minor - inv.discount_minor
+    assert inv.total_due_minor == inv.taxable_base_minor + inv.tax_minor
+
+    let ar_debits: u64 = 0
+    let rev_credits: u64 = 0
+    let tax_credits: u64 = 0
+    let total_debits: u64 = 0
+    let total_credits: u64 = 0
+
+    for i in 0..inv.postings.len() {
+        let p: AccountingPosting = inv.postings[i]
+        assert p.amount_minor > 0
+        assert p.debit_account != p.credit_account
+        total_debits += p.amount_minor
+        total_credits += p.amount_minor
+        if p.debit_account == accounts.receivable_account {
+            ar_debits += p.amount_minor
+        }
+        if p.credit_account == accounts.revenue_account {
+            rev_credits += p.amount_minor
+        }
+        if p.credit_account == accounts.tax_payable_account {
+            tax_credits += p.amount_minor
+        }
+    }
+
+    assert total_debits == total_credits
+    assert total_debits == inv.total_due_minor
+    assert ar_debits == inv.total_due_minor
+    assert rev_credits == inv.taxable_base_minor
+    assert tax_credits == inv.tax_minor
+    assert sum_posting_amounts(inv.postings)? == inv.total_due_minor
+}
+
+// =============================================================================
+// 1. Subscription Lifecycle, Guards & Deterministic Dunning
+// =============================================================================
+
+test "subscription: constructors validate timestamps, periods, and overflow" {
+    assert (try Subscription.new_active(1, 0, MONTH_30_SECS)) == .Err(Error.InvalidTimestamp)
+    assert (try Subscription.new_active(1, BASE_NOW, 0)) == .Err(Error.InvalidPeriod)
+    assert (try Subscription.new_active(1, std.u64.MAX, 1)) == .Err(Error.ArithmeticOverflow)
+
+    assert (try Subscription.new_trialing(2, 0, 7 * DAY_SECS, MONTH_30_SECS)) == .Err(Error.InvalidTimestamp)
+    assert (try Subscription.new_trialing(2, BASE_NOW, 0, MONTH_30_SECS)) == .Err(Error.InvalidPeriod)
+    assert (try Subscription.new_trialing(2, BASE_NOW, 7 * DAY_SECS, 0)) == .Err(Error.InvalidPeriod)
+    assert (try Subscription.new_trialing(2, std.u64.MAX, 1, MONTH_30_SECS)) == .Err(Error.ArithmeticOverflow)
+
+    let active: Subscription = Subscription.new_active(10, BASE_NOW, MONTH_30_SECS)?
+    assert active.id == 10
+    assert active.status == SubStatus.Active
+    assert active.current_period_start == BASE_NOW
+    assert active.current_period_end == BASE_NOW + MONTH_30_SECS
+    assert active.period_secs == MONTH_30_SECS
+    assert active.trial_end_unix == .None
+    assert active.dunning_attempts == 0u32
+    assert active.next_retry_unix == .None
+    assert active.paused_at_unix == .None
+    assert active.canceled_at_unix == .None
+
+    let trialing: Subscription = Subscription.new_trialing(11, BASE_NOW, 14 * DAY_SECS, MONTH_30_SECS)?
+    assert trialing.id == 11
+    assert trialing.status == SubStatus.Trialing
+    assert trialing.current_period_start == BASE_NOW
+    assert trialing.current_period_end == BASE_NOW + 14 * DAY_SECS
+    assert trialing.trial_end_unix == .Some(BASE_NOW + 14 * DAY_SECS)
+}
+
+test "subscription: full happy-path lifecycle across all states" {
+    let policy: DunningPolicy = standard_policy(3u32, true)
+    let sub0: Subscription = Subscription.new_trialing(42, BASE_NOW, 14 * DAY_SECS, MONTH_30_SECS)?
+
+    // Cannot end trial before trial_end_unix
+    let trial_end: u64 = BASE_NOW + 14 * DAY_SECS
+    assert (try transition_trial_end(sub0, trial_end - 1)) == .Err(Error.TrialNotEnded)
+
+    // Exact boundary: now_unix == trial_end_unix succeeds
+    let sub1: Subscription = transition_trial_end(sub0, trial_end)?
+    assert sub1.status == SubStatus.Active
+    assert sub1.current_period_start == trial_end
+    assert sub1.current_period_end == trial_end + MONTH_30_SECS
+    assert sub1.trial_end_unix == .None
+
+    // Renewal payment succeeds
+    let t_renew: u64 = trial_end + MONTH_30_SECS
+    let sub2: Subscription = record_payment_succeeded(sub1, t_renew)?
+    assert sub2.status == SubStatus.Active
+    assert sub2.current_period_start == t_renew
+    assert sub2.current_period_end == t_renew + MONTH_30_SECS
+    assert sub2.dunning_attempts == 0u32
+
+    // Payment fails -> PastDue with retry #1 (+3600s)
+    let t_fail1: u64 = t_renew + MONTH_30_SECS
+    let sub3: Subscription = record_payment_failed(sub2, policy, t_fail1)?
+    assert sub3.status == SubStatus.PastDue
+    assert sub3.dunning_attempts == 1u32
+    assert sub3.next_retry_unix == .Some(t_fail1 + 3_600)
+
+    // Recovery payment from PastDue -> Active and clears dunning
+    let t_recover: u64 = t_fail1 + 3_600
+    let sub4: Subscription = record_payment_succeeded(sub3, t_recover)?
+    assert sub4.status == SubStatus.Active
+    assert sub4.dunning_attempts == 0u32
+    assert sub4.next_retry_unix == .None
+    assert sub4.current_period_start == t_recover
+    assert sub4.current_period_end == t_recover + MONTH_30_SECS
+
+    // Pause -> cannot bill while paused -> Resume -> Active -> Cancel
+    let t_pause: u64 = t_recover + DAY_SECS
+    let sub5: Subscription = pause(sub4, t_pause)?
+    assert sub5.status == SubStatus.Paused
+    assert sub5.paused_at_unix == .Some(t_pause)
+    assert sub5.next_retry_unix == .None
+
+    assert (try record_payment_succeeded(sub5, t_pause + 10)) == .Err(Error.InvalidTransition)
+    assert (try record_payment_failed(sub5, policy, t_pause + 10)) == .Err(Error.InvalidTransition)
+
+    let t_resume: u64 = t_pause + 5 * DAY_SECS
+    let sub6: Subscription = resume(sub5, t_resume)?
+    assert sub6.status == SubStatus.Active
+    assert sub6.paused_at_unix == .None
+    assert sub6.current_period_start == t_resume
+    assert sub6.current_period_end == t_resume + MONTH_30_SECS
+    assert sub6.dunning_attempts == 0u32
+
+    let t_cancel: u64 = t_resume + DAY_SECS
+    let sub7: Subscription = cancel(sub6, t_cancel)?
+    assert sub7.status == SubStatus.Canceled
+    assert sub7.canceled_at_unix == .Some(t_cancel)
+    assert sub7.next_retry_unix == .None
+    assert sub7.paused_at_unix == .None
+}
+
+test "subscription: exhaustive invalid transition matrix and terminal Canceled invariants" {
+    let policy: DunningPolicy = standard_policy(3u32, true)
+    let trialing: Subscription = Subscription.new_trialing(1, BASE_NOW, 7 * DAY_SECS, MONTH_30_SECS)?
+    let active: Subscription = Subscription.new_active(2, BASE_NOW, MONTH_30_SECS)?
+    let past_due: Subscription = record_payment_failed(active, policy, BASE_NOW + MONTH_30_SECS)?
+    let paused: Subscription = pause(past_due, BASE_NOW + MONTH_30_SECS + 10)?
+    let canceled: Subscription = cancel(active, BASE_NOW + 100)?
+
+    let t: u64 = BASE_NOW + 10 * DAY_SECS
+
+    // Trialing rejects billing, pause, resume; allows cancel
+    assert (try record_payment_succeeded(trialing, t)) == .Err(Error.InvalidTransition)
+    assert (try record_payment_failed(trialing, policy, t)) == .Err(Error.InvalidTransition)
+    assert (try pause(trialing, t)) == .Err(Error.InvalidTransition)
+    assert (try resume(trialing, t)) == .Err(Error.InvalidTransition)
+    let canceled_trial: Subscription = cancel(trialing, t)?
+    assert canceled_trial.status == SubStatus.Canceled
+    assert canceled_trial.trial_end_unix == .None
+
+    // Active rejects trial_end and resume
+    assert (try transition_trial_end(active, t)) == .Err(Error.InvalidTransition)
+    assert (try resume(active, t)) == .Err(Error.InvalidTransition)
+
+    // PastDue rejects trial_end and resume; allows pause and cancel
+    assert (try transition_trial_end(past_due, t)) == .Err(Error.InvalidTransition)
+    assert (try resume(past_due, t)) == .Err(Error.InvalidTransition)
+    assert paused.status == SubStatus.Paused
+    assert paused.dunning_attempts == 1u32
+    assert paused.next_retry_unix == .None
+    let canceled_pd: Subscription = cancel(past_due, t)?
+    assert canceled_pd.status == SubStatus.Canceled
+
+    // Paused rejects trial_end, payment_succeeded, payment_failed, pause; allows cancel
+    assert (try transition_trial_end(paused, t)) == .Err(Error.InvalidTransition)
+    assert (try record_payment_succeeded(paused, t)) == .Err(Error.InvalidTransition)
+    assert (try record_payment_failed(paused, policy, t)) == .Err(Error.InvalidTransition)
+    assert (try pause(paused, t)) == .Err(Error.InvalidTransition)
+    let canceled_paused: Subscription = cancel(paused, t)?
+    assert canceled_paused.status == SubStatus.Canceled
+    assert canceled_paused.paused_at_unix == .None
+
+    // Canceled is strictly terminal: every single transition fails
+    assert (try transition_trial_end(canceled, t)) == .Err(Error.InvalidTransition)
+    assert (try record_payment_succeeded(canceled, t)) == .Err(Error.InvalidTransition)
+    assert (try record_payment_failed(canceled, policy, t)) == .Err(Error.InvalidTransition)
+    assert (try pause(canceled, t)) == .Err(Error.InvalidTransition)
+    assert (try resume(canceled, t)) == .Err(Error.InvalidTransition)
+    assert (try cancel(canceled, t)) == .Err(Error.InvalidTransition)
+
+    // Zero timestamp rejected on every transition
+    assert (try transition_trial_end(trialing, 0)) == .Err(Error.InvalidTimestamp)
+    assert (try record_payment_succeeded(active, 0)) == .Err(Error.InvalidTimestamp)
+    assert (try record_payment_failed(active, policy, 0)) == .Err(Error.InvalidTimestamp)
+    assert (try pause(active, 0)) == .Err(Error.InvalidTimestamp)
+    assert (try resume(paused, 0)) == .Err(Error.InvalidTimestamp)
+    assert (try cancel(active, 0)) == .Err(Error.InvalidTimestamp)
+
+    // Defensive checks on malformed Subscription structs and timestamp overflow
+    let active_with_trial_ts: Subscription = Subscription {
+        id: 98,
+        status: SubStatus.Active,
+        current_period_start: BASE_NOW,
+        current_period_end: BASE_NOW + MONTH_30_SECS,
+        period_secs: MONTH_30_SECS,
+        trial_end_unix: .Some(BASE_NOW + 10),
+        dunning_attempts: 0u32,
+        next_retry_unix: .None,
+        paused_at_unix: .None,
+        canceled_at_unix: .None,
+    }
+    assert (try transition_trial_end(active_with_trial_ts, BASE_NOW + 10)) == .Err(Error.InvalidTransition)
+
+    let bad_trial_none: Subscription = Subscription {
+        id: 99,
+        status: SubStatus.Trialing,
+        current_period_start: BASE_NOW,
+        current_period_end: BASE_NOW + 10,
+        period_secs: MONTH_30_SECS,
+        trial_end_unix: .None,
+        dunning_attempts: 0u32,
+        next_retry_unix: .None,
+        paused_at_unix: .None,
+        canceled_at_unix: .None,
+    }
+    assert (try transition_trial_end(bad_trial_none, t)) == .Err(Error.InvalidTransition)
+
+    let zero_period_trial: Subscription = Subscription {
+        id: 99,
+        status: SubStatus.Trialing,
+        current_period_start: BASE_NOW,
+        current_period_end: BASE_NOW + 10,
+        period_secs: 0,
+        trial_end_unix: .Some(BASE_NOW + 10),
+        dunning_attempts: 0u32,
+        next_retry_unix: .None,
+        paused_at_unix: .None,
+        canceled_at_unix: .None,
+    }
+    assert (try transition_trial_end(zero_period_trial, BASE_NOW + 10)) == .Err(Error.InvalidPeriod)
+
+    let zero_period_active: Subscription = Subscription {
+        id: 99,
+        status: SubStatus.Active,
+        current_period_start: BASE_NOW,
+        current_period_end: BASE_NOW + 10,
+        period_secs: 0,
+        trial_end_unix: .None,
+        dunning_attempts: 0u32,
+        next_retry_unix: .None,
+        paused_at_unix: .None,
+        canceled_at_unix: .None,
+    }
+    assert (try record_payment_succeeded(zero_period_active, t)) == .Err(Error.InvalidPeriod)
+
+    let zero_period_paused: Subscription = Subscription {
+        id: 99,
+        status: SubStatus.Paused,
+        current_period_start: BASE_NOW,
+        current_period_end: BASE_NOW + 10,
+        period_secs: 0,
+        trial_end_unix: .None,
+        dunning_attempts: 0u32,
+        next_retry_unix: .None,
+        paused_at_unix: .Some(BASE_NOW),
+        canceled_at_unix: .None,
+    }
+    assert (try resume(zero_period_paused, t)) == .Err(Error.InvalidPeriod)
+
+    // Overflow checks on period extension and retry scheduling
+    assert (try transition_trial_end(trialing, std.u64.MAX)) == .Err(Error.ArithmeticOverflow)
+    assert (try record_payment_succeeded(active, std.u64.MAX)) == .Err(Error.ArithmeticOverflow)
+    assert (try record_payment_failed(active, policy, std.u64.MAX)) == .Err(Error.ArithmeticOverflow)
+    assert (try resume(paused, std.u64.MAX)) == .Err(Error.ArithmeticOverflow)
+}
+
+test "subscription: dunning schedule clamping, exhaustion to Canceled vs PastDue, and invalid policies" {
+    // Invalid policies
+    let bad_zero_max: DunningPolicy = DunningPolicy {
+        retry_delays_secs: [3_600],
+        max_attempts: 0u32,
+        cancel_on_exhaust: true,
+    }
+    let bad_empty_delays: DunningPolicy = DunningPolicy {
+        retry_delays_secs: [],
+        max_attempts: 3u32,
+        cancel_on_exhaust: true,
+    }
+    let bad_zero_delay: DunningPolicy = DunningPolicy {
+        retry_delays_secs: [3_600, 0],
+        max_attempts: 3u32,
+        cancel_on_exhaust: true,
+    }
+    assert (try validate_dunning_policy(bad_zero_max)) == .Err(Error.InvalidDunningPolicy)
+    assert (try validate_dunning_policy(bad_empty_delays)) == .Err(Error.InvalidDunningPolicy)
+    assert (try validate_dunning_policy(bad_zero_delay)) == .Err(Error.InvalidDunningPolicy)
+
+    let sub0: Subscription = Subscription.new_active(5, BASE_NOW, MONTH_30_SECS)?
+    assert (try record_payment_failed(sub0, bad_zero_delay, BASE_NOW + 1)) == .Err(Error.InvalidDunningPolicy)
+
+    // Short retry schedule (2 delays) with max_attempts = 4 tests exact index clamping (0 -> 1 -> 1 -> exhaust)
+    let cancel_policy: DunningPolicy = DunningPolicy {
+        retry_delays_secs: [600, 3_600],
+        max_attempts: 4u32,
+        cancel_on_exhaust: true,
+    }
+    let s1: Subscription = record_payment_failed(sub0, cancel_policy, BASE_NOW + 100)?
+    assert s1.status == SubStatus.PastDue
+    assert s1.dunning_attempts == 1u32
+    assert s1.next_retry_unix == .Some(BASE_NOW + 100 + 600)
+
+    let s2: Subscription = record_payment_failed(s1, cancel_policy, BASE_NOW + 700)?
+    assert s2.status == SubStatus.PastDue
+    assert s2.dunning_attempts == 2u32
+    assert s2.next_retry_unix == .Some(BASE_NOW + 700 + 3_600)
+
+    let s3: Subscription = record_payment_failed(s2, cancel_policy, BASE_NOW + 4_300)?
+    assert s3.status == SubStatus.PastDue
+    assert s3.dunning_attempts == 3u32
+    assert s3.next_retry_unix == .Some(BASE_NOW + 4_300 + 3_600)
+
+    // Attempt 4 hits max_attempts -> terminal Canceled
+    let s4: Subscription = record_payment_failed(s3, cancel_policy, BASE_NOW + 7_900)?
+    assert s4.status == SubStatus.Canceled
+    assert s4.dunning_attempts == 4u32
+    assert s4.next_retry_unix == .None
+    assert s4.canceled_at_unix == .Some(BASE_NOW + 7_900)
+    assert (try record_payment_failed(s4, cancel_policy, BASE_NOW + 8_000)) == .Err(Error.InvalidTransition)
+
+    // Exhaustion with cancel_on_exhaust = false stays PastDue with next_retry_unix = None
+    let keep_policy: DunningPolicy = DunningPolicy {
+        retry_delays_secs: [600],
+        max_attempts: 2u32,
+        cancel_on_exhaust: false,
+    }
+    let k1: Subscription = record_payment_failed(sub0, keep_policy, BASE_NOW + 10)?
+    assert k1.status == SubStatus.PastDue
+    assert k1.next_retry_unix == .Some(BASE_NOW + 610)
+    let k2: Subscription = record_payment_failed(k1, keep_policy, BASE_NOW + 610)?
+    assert k2.status == SubStatus.PastDue
+    assert k2.dunning_attempts == 2u32
+    assert k2.next_retry_unix == .None
+    assert k2.canceled_at_unix == .None
+
+    // Can still recover via manual payment after non-canceling exhaustion
+    let k3: Subscription = record_payment_succeeded(k2, BASE_NOW + 1_000)?
+    assert k3.status == SubStatus.Active
+    assert k3.dunning_attempts == 0u32
+
+    // Overflow on u32 dunning_attempts counter
+    let max_dunning: Subscription = Subscription {
+        id: 7,
+        status: SubStatus.PastDue,
+        current_period_start: BASE_NOW,
+        current_period_end: BASE_NOW + MONTH_30_SECS,
+        period_secs: MONTH_30_SECS,
+        trial_end_unix: .None,
+        dunning_attempts: std.u32.MAX,
+        next_retry_unix: .None,
+        paused_at_unix: .None,
+        canceled_at_unix: .None,
+    }
+    assert (try record_payment_failed(max_dunning, keep_policy, BASE_NOW + 10)) == .Err(Error.ArithmeticOverflow)
+}
+
+// =============================================================================
+// 2. Exact 128-bit Widening Proration & Plan Change Conservation
+// =============================================================================
+
+test "proration: exact 128-bit mul_divmod, half-up rounding, and top-bit carry paths" {
+    assert (try mul_divmod_u64(10, 20, 0)) == .Err(Error.InvalidPeriod)
+    assert (try mul_divmod_u64(std.u64.MAX, 11, 10)) == .Err(Error.ArithmeticOverflow)
+
+    // Boundary: hi == d - 1 succeeds with exact quotient == u64::MAX
+    let (q_max, r_max) = mul_divmod_u64(std.u64.MAX, 10, 10)?
+    assert q_max == std.u64.MAX
+    assert r_max == 0
+
+    // High-bit divisor (d > 2^63) where top_bit == 1 triggers across all 64 steps
+    // (2^64 - 1) * (2^64 - 2) / (2^64 - 1) == (2^64 - 2) rem 0
+    let max_u64: u64 = std.u64.MAX
+    let (q_hi1, r_hi1) = mul_divmod_u64(max_u64, max_u64 - 1, max_u64)?
+    assert q_hi1 == max_u64 - 1
+    assert r_hi1 == 0
+
+    // (N - 2) * (N - 4) = (N - 3) * (N - 4) + (N - 4), where N = 2^64
+    let (q_hi2, r_hi2) = mul_divmod_u64(max_u64 - 1, max_u64 - 3, max_u64 - 2)?
+    assert q_hi2 == max_u64 - 3
+    assert r_hi2 == max_u64 - 3
+    // Half-up rounds up since rem (N - 4) >= d - rem (1)
+    assert mul_div_round_half_up_u64(max_u64 - 1, max_u64 - 3, max_u64 - 2)? == max_u64 - 2
+
+    // Exact half-up rounding threshold at d = 10_000
+    assert mul_div_round_half_up_u64(1, 4_999, 10_000)? == 0
+    assert mul_div_round_half_up_u64(1, 5_000, 10_000)? == 1
+    assert mul_div_round_half_up_u64(1, 5_001, 10_000)? == 1
+
+    // Rounding up past u64::MAX fails with ArithmeticOverflow
+    assert (try mul_div_round_half_up_u64(max_u64, 3, 2)) == .Err(Error.ArithmeticOverflow)
+    // Case where quotient == u64::MAX and rem >= d - rem:
+    // (2^64 - 1) * 2 + 1 overflows 128-bit quotient? No: hi = 1, lo = 2^64 - 2 -> q = 2^64 - 1, rem = 0.
+    // Instead: a = 2^64 - 1, b = 3, d = 3 -> q = MAX, rem = 0.
+    // To get q = 2^64 - 1 and rem >= d/2 with d = 2^64 - 1?
+    // (2^64 - 1) * (2^64 - 1) / (2^64 - 1) has rem = 0.
+    // With d = 4: q = 2^64 - 1, rem = 2 => N*4 - 4 + 2 = 4N - 2 = 2 * (2N - 1)... doesn't factor into a*b <= (N-1)^2.
+    // With d = 2^64 - 2: (2^64 - 1)*(2^64 - 2) -> rem = 0.
+    // Try a = 2^64 - 1, b = 2^64 - 1, d = 2^64 - 1 -> rem = 0.
+    // Try d = 2^64 - 1? No, q = 2^64 - 1 with rem = d - 1 requires a*b = (N-1)*d + (d-1) = N*d - 1.
+    // For d = 2^64 - 1: N*(N-1) - 1 = N^2 - N - 1 <= (N-1)^2 = N^2 - 2N + 1? No, N^2 - N - 1 > (N-1)^2.
+    // For d = 2^63 + 1: q = N - 1, rem = 2^63 => (N-1)*(2^63+1) + 2^63 = N*2^63 + N - 1 = 2^127 + 2^64 - 1!
+    // What about a = 2^64 - 1, b = 2^64 - 1 -> N^2 - 2N + 1 = (N - 1)(N - 1).
+    // Let d = 2^64 - 1? Wait: for a = N - 1, b = N - 1, d = N - 1 -> q = N - 1, rem = 0.
+    // For a = N - 1, b = N - 1, d = N - 2? (N-1)^2 = N^2 - 2N + 1 = (N - 2)*N + 1 -> hi = N - 2 == d -> overflow!
+    // So q = N - 1 with rem >= d - rem is mathematically impossible for any u64 a, b, d when d <= N - 1:
+    // Proof: a*b <= (N-1)^2 = N^2 - 2N + 1. If q = N - 1 and rem >= d/2, then a*b >= (N-1)*d + d/2 = N*d - d/2.
+    // Since hi < d => d >= 2, wait: if d = 2: (N-1)*2 + 1 = 2N - 1. Is 2N - 1 = a*b with a,b < N?
+    // YES! 2^65 - 1 = (2^64 - 1)... no, 2^65 - 1 = 3 * ... let's check d = 3: 3*N - 1?
+    // 3*2^64 - 1 = 55340232221128654847 = 3 * ... wait: (2^32) * ... no, a*b = 3*N - 3 + 2 = 3*N - 1.
+    // Let's check d = 5: (N-1)*5 + 3 = 5*N - 2 = 2 * (2.5N - 1) = 2 * (5 * 2^63 - 1).
+    //Wait: 5 * 2^63 - 1 > 2^64! Instead take a = 2^64 - 2, b = 3? (N-2)*3 = 3N - 6. Divide by d = 3: q = N - 2, rem = 0.
+    // Take d = 10, q = N - 1, rem = 5: (N-1)*10 + 5 = 10*N - 5 = 5 * (2*N - 1) (2N-1 > N).
+    // Take d = 100, q = N - 1, rem = 50: 100*N - 50 = 10 * (10N - 5) (still > N).
+    // Take d = 400, q = N - 1, rem = 200: 400*N - 200 = 20 * (20N - 10) ... wait, for a*b = d*N - (d - rem),
+    // if a = N - 1, b = d: a*b = d*N - d (q = N - 1, rem = 0). To get rem > 0 we need a*b > d*N - d.
+    // Wait: if b = d and a = N - 1, that's the largest possible product with b <= d!
+    // What if b = d + 1? Then a <= N - 1. Take a = N - 2, b = d + 1:
+    // a*b = (N - 2)(d + 1) = d*N + N - 2d - 2.
+    // We want d*N - d/2 <= d*N + N - 2d - 2 < d*N, i.e., N - 2 < 2d and 2d - d/2 <= N - 2?
+    // Wait: N - 2d - 2 < 0 => 2d > N - 2 => d >= 2^63.
+    // And N - 2d - 2 >= -d/2 => 1.5 d <= N - 2 => d <= (2/3) N!
+    // YES! Pick d = 0x9000_0000_0000_0000u64 (between 0.5*N and 0.666*N), a = max_u64 - 1 (N - 2), b = d + 1!
+    // Check: a * b = (N - 2)(d + 1) = d*N + (N - 2d - 2).
+    // With d = 9 * 2^60: 2d = 18 * 2^60 = N + 2 * 2^60.
+    // So N - 2d - 2 = -2 * 2^60 - 2.
+    // Thus a*b = d*N - (2*2^60 + 2) = (N - 1)*d + (d - 2*2^60 - 2) = (N - 1)*d + (7*2^60 - 2)!
+    // Quotient = N - 1 = std.u64.MAX, Remainder = 7*2^60 - 2 > d/2 (4.5*2^60)!
+    // Half-up rounding adds 1 to std.u64.MAX -> ArithmeticOverflow!
+    let d_ovf: u64 = 0x9000_0000_0000_0000u64
+    let (q_ovf, r_ovf) = mul_divmod_u64(max_u64 - 1, d_ovf + 1, d_ovf)?
+    assert q_ovf == max_u64
+    assert r_ovf == 0x7000_0000_0000_0000u64 - 2
+    assert (try mul_div_round_half_up_u64(max_u64 - 1, d_ovf + 1, d_ovf)) == .Err(Error.ArithmeticOverflow)
+
+    // checked_mul_u64 boundary
+    assert checked_mul_u64(1_000_000, 2_000_000)? == 2_000_000_000_000
+    assert (try checked_mul_u64(std.u64.MAX, 2)) == .Err(Error.ArithmeticOverflow)
+}
+
+test "proration: exact conservation across prime & calendar denominators (7, 28, 30, 31, 365 days)" {
+    // Error validation
+    assert (try prorate_amount(9_900, 0, 0)) == .Err(Error.InvalidPeriod)
+    assert (try prorate_amount(9_900, 1, 0)) == .Err(Error.InvalidPeriod)
+    assert (try prorate_amount(9_900, 31, 30)) == .Err(Error.ElapsedExceedsPeriod)
+    assert (try compute_plan_change(1_000, 2_000, 10, 0)) == .Err(Error.InvalidPeriod)
+    assert (try compute_plan_change(1_000, 2_000, 11, 10)) == .Err(Error.ElapsedExceedsPeriod)
+
+    // Large values that overflow naive 64-bit multiplication (amount * elapsed > 2^64)
+    let huge_amount: u64 = 10_000_000_000_000 // $100B in minor units
+    let year_secs: u64 = 365 * DAY_SECS
+    let half_year: u64 = year_secs / 2
+    let half_used: u64 = prorate_amount(huge_amount, half_year, year_secs)?
+    assert half_used == 5_000_000_000_000
+
+    // Conservation across 7, 28, 30, 31, 365 days + pure primes (7, 13, 31, 97, 365*86400)
+    let periods: [u64; 8] = [
+        7,
+        13,
+        31,
+        97,
+        7 * DAY_SECS,
+        28 * DAY_SECS,
+        30 * DAY_SECS,
+        31 * DAY_SECS,
+    ]
+    let amounts: [u64; 5] = [0, 1, 999, 4_999, 100_000_003]
+
+    for p_idx in 0..periods.len() {
+        let total: u64 = periods[p_idx]
+        for a_idx in 0..amounts.len() {
+            let old_amt: u64 = amounts[a_idx]
+            let new_amt: u64 = old_amt + 3_333
+            // Sample 0, 1, mid, total - 1, total
+            let samples: [u64; 5] = [0, 1, total / 2, total - 1, total]
+            for s_idx in 0..samples.len() {
+                let elapsed: u64 = samples[s_idx]
+                let used: u64 = prorate_amount(old_amt, elapsed, total)?
+                let res: ProrationResult = compute_plan_change(old_amt, new_amt, elapsed, total)?
+                // Exact conservation: used + unused == old_amount
+                assert used + res.unused_credit == old_amt
+                let used_new: u64 = prorate_amount(new_amt, elapsed, total)?
+                assert used_new + res.new_charge == new_amt
+                // Upgrade monotonicity
+                assert res.new_charge >= res.unused_credit
+                assert !res.is_credit
+                assert res.net_due_signed == (res.new_charge - res.unused_credit).to_i64()
+
+                // Same-plan switch neutrality
+                let same: ProrationResult = compute_plan_change(old_amt, old_amt, elapsed, total)?
+                assert same.net_due_signed == 0i64
+                assert !same.is_credit
+            }
+        }
+    }
+
+    // 365-day annual plan downgrade yields exact credit
+    let annual_used: u64 = prorate_amount(120_000, 100 * DAY_SECS, 365 * DAY_SECS)?
+    let down: ProrationResult = compute_plan_change(120_000, 36_500, 100 * DAY_SECS, 365 * DAY_SECS)?
+    assert annual_used + down.unused_credit == 120_000
+    assert down.is_credit
+    assert down.net_due_signed == 0i64 - (down.unused_credit - down.new_charge).to_i64()
+
+    // Exact boundary for signed i64 diff overflow (both upgrade and downgrade)
+    let max_i64_u: u64 = 9_223_372_036_854_775_807u64
+    let ok_up: ProrationResult = compute_plan_change(0, max_i64_u, 0, 100)?
+    assert ok_up.net_due_signed == 9_223_372_036_854_775_807i64
+    assert !ok_up.is_credit
+    assert (try compute_plan_change(0, max_i64_u + 1, 0, 100)) == .Err(Error.ArithmeticOverflow)
+
+    let ok_down: ProrationResult = compute_plan_change(max_i64_u, 0, 0, 100)?
+    assert ok_down.net_due_signed == 0i64 - 9_223_372_036_854_775_807i64
+    assert ok_down.is_credit
+    assert (try compute_plan_change(max_i64_u + 1, 0, 0, 100)) == .Err(Error.ArithmeticOverflow)
+}
+
+// =============================================================================
+// 3. Tiered Graduated & Volume Usage Metering
+// =============================================================================
+
+test "metering: tier schedule validation rejects malformed brackets" {
+    let empty: [MeterTier; 0] = []
+    assert (try validate_tiers(empty)) == .Err(Error.EmptyTiers)
+    assert (try compute_usage_charge(0, PricingModel.Graduated, empty)) == .Err(Error.EmptyTiers)
+
+    let zero_bound: [MeterTier; 2] = [
+        MeterTier { up_to: .Some(0), unit_price_minor: 10, flat_fee_minor: 0 },
+        MeterTier { up_to: .None, unit_price_minor: 5, flat_fee_minor: 0 },
+    ]
+    assert (try validate_tiers(zero_bound)) == .Err(Error.InvalidTierOrder)
+
+    let dup_bound: [MeterTier; 3] = [
+        MeterTier { up_to: .Some(100), unit_price_minor: 10, flat_fee_minor: 0 },
+        MeterTier { up_to: .Some(100), unit_price_minor: 8, flat_fee_minor: 0 },
+        MeterTier { up_to: .None, unit_price_minor: 5, flat_fee_minor: 0 },
+    ]
+    assert (try validate_tiers(dup_bound)) == .Err(Error.InvalidTierOrder)
+
+    let desc_bound: [MeterTier; 3] = [
+        MeterTier { up_to: .Some(200), unit_price_minor: 10, flat_fee_minor: 0 },
+        MeterTier { up_to: .Some(100), unit_price_minor: 8, flat_fee_minor: 0 },
+        MeterTier { up_to: .None, unit_price_minor: 5, flat_fee_minor: 0 },
+    ]
+    assert (try validate_tiers(desc_bound)) == .Err(Error.InvalidTierOrder)
+
+    let early_unbounded: [MeterTier; 2] = [
+        MeterTier { up_to: .None, unit_price_minor: 10, flat_fee_minor: 0 },
+        MeterTier { up_to: .Some(100), unit_price_minor: 5, flat_fee_minor: 0 },
+    ]
+    assert (try validate_tiers(early_unbounded)) == .Err(Error.UnboundedTierNotLast)
+
+    let missing_unbounded: [MeterTier; 2] = [
+        MeterTier { up_to: .Some(100), unit_price_minor: 10, flat_fee_minor: 0 },
+        MeterTier { up_to: .Some(500), unit_price_minor: 5, flat_fee_minor: 0 },
+    ]
+    assert (try validate_tiers(missing_unbounded)) == .Err(Error.LastTierMustBeUnbounded)
+}
+
+test "metering: graduated vs volume exact boundary values and overflow guards" {
+    let tiers: [MeterTier; 3] = [
+        MeterTier { up_to: .Some(10), unit_price_minor: 100, flat_fee_minor: 50 },
+        MeterTier { up_to: .Some(20), unit_price_minor: 80, flat_fee_minor: 25 },
+        MeterTier { up_to: .None, unit_price_minor: 50, flat_fee_minor: 10 },
+    ]
+
+    // Zero usage
+    assert compute_usage_charge(0, PricingModel.Graduated, tiers)? == 0
+    assert compute_usage_charge(0, PricingModel.Volume, tiers)? == 0
+
+    // Inside tier 1 (1 and exact boundary 10)
+    assert compute_usage_charge(1, PricingModel.Graduated, tiers)? == 150
+    assert compute_usage_charge(1, PricingModel.Volume, tiers)? == 150
+    assert compute_usage_charge(10, PricingModel.Graduated, tiers)? == 1_050
+    assert compute_usage_charge(10, PricingModel.Volume, tiers)? == 1_050
+
+    // Cross into tier 2 (11 and exact boundary 20)
+    // Graduated(11): 10*100+50 + 1*80+25 = 1155
+    // Volume(11):    11*80+25 = 905
+    assert compute_usage_charge(11, PricingModel.Graduated, tiers)? == 1_155
+    assert compute_usage_charge(11, PricingModel.Volume, tiers)? == 905
+    // Graduated(20): 1050 + 10*80+25 = 1875
+    // Volume(20):    20*80+25 = 1625
+    assert compute_usage_charge(20, PricingModel.Graduated, tiers)? == 1_875
+    assert compute_usage_charge(20, PricingModel.Volume, tiers)? == 1_625
+
+    // Cross into unbounded tier 3 (21 and 25)
+    // Graduated(21): 1875 + 1*50+10 = 1935
+    // Volume(21):    21*50+10 = 1060
+    assert compute_usage_charge(21, PricingModel.Graduated, tiers)? == 1_935
+    assert compute_usage_charge(21, PricingModel.Volume, tiers)? == 1_060
+    assert compute_usage_charge(25, PricingModel.Graduated, tiers)? == 2_135
+    assert compute_usage_charge(25, PricingModel.Volume, tiers)? == 1_260
+
+    // Single unbounded tier
+    let flat_tier: [MeterTier; 1] = [
+        MeterTier { up_to: .None, unit_price_minor: 15, flat_fee_minor: 100 },
+    ]
+    assert compute_usage_charge(7, PricingModel.Graduated, flat_tier)? == 205
+    assert compute_usage_charge(7, PricingModel.Volume, flat_tier)? == 205
+
+    // Overflow checks (unit_cost, flat_fee add, and cross-tier sum)
+    let ovf_mul: [MeterTier; 1] = [
+        MeterTier { up_to: .None, unit_price_minor: std.u64.MAX, flat_fee_minor: 0 },
+    ]
+    assert (try compute_usage_charge(2, PricingModel.Graduated, ovf_mul)) == .Err(Error.ArithmeticOverflow)
+    assert (try compute_usage_charge(2, PricingModel.Volume, ovf_mul)) == .Err(Error.ArithmeticOverflow)
+
+    let ovf_flat: [MeterTier; 1] = [
+        MeterTier { up_to: .None, unit_price_minor: 1, flat_fee_minor: std.u64.MAX },
+    ]
+    assert (try compute_usage_charge(1, PricingModel.Graduated, ovf_flat)) == .Err(Error.ArithmeticOverflow)
+    assert (try compute_usage_charge(1, PricingModel.Volume, ovf_flat)) == .Err(Error.ArithmeticOverflow)
+
+    let ovf_sum: [MeterTier; 2] = [
+        MeterTier { up_to: .Some(1), unit_price_minor: std.u64.MAX, flat_fee_minor: 0 },
+        MeterTier { up_to: .None, unit_price_minor: 1, flat_fee_minor: 0 },
+    ]
+    assert (try compute_usage_charge(2, PricingModel.Graduated, ovf_sum)) == .Err(Error.ArithmeticOverflow)
+}
+
+// =============================================================================
+// 4. Invoice Finalization, Discounts, Tax (Half-Up Bps) & Double-Entry Postings
+// =============================================================================
+
+test "invoice: discounts, half-up tax, clamping, and double-entry conservation" {
+    let accts: InvoiceAccounts = standard_accounts()
+    let lines: [InvoiceLine; 3] = [
+        InvoiceLine { quantity: 2, unit_amount_minor: 2_500 },
+        InvoiceLine { quantity: 3, unit_amount_minor: 1_000 },
+        InvoiceLine { quantity: 1, unit_amount_minor: 1_999 },
+    ]
+    // Subtotal = 5000 + 3000 + 1999 = 9999
+
+    // No discount, 8.25% tax (825 bps): 9999 * 825 / 10000 = 824.9175 -> half-up = 825
+    let tax_825: TaxRateBps = TaxRateBps.new(825)?
+    let inv1: Invoice = finalize_invoice(101, BASE_NOW, lines, .None, tax_825, accts)?
+    assert inv1.id == 101
+    assert inv1.issued_at_unix == BASE_NOW
+    assert inv1.subtotal_minor == 9_999
+    assert inv1.discount_minor == 0
+    assert inv1.taxable_base_minor == 9_999
+    assert inv1.tax_minor == 825
+    assert inv1.total_due_minor == 10_824
+    assert inv1.postings.len() == 2
+    assert_balanced_invoice(inv1, accts)?
+
+    // Fixed discount below subtotal
+    let inv2: Invoice = finalize_invoice(
+        102,
+        BASE_NOW,
+        lines,
+        .Some(Discount.FixedMinor(1_999)),
+        TaxRateBps.new(1_000)?,
+        accts,
+    )?
+    assert inv2.discount_minor == 1_999
+    assert inv2.taxable_base_minor == 8_000
+    assert inv2.tax_minor == 800
+    assert inv2.total_due_minor == 8_800
+    assert inv2.postings.len() == 2
+    assert_balanced_invoice(inv2, accts)?
+
+    // Fixed discount exceeding subtotal is clamped to subtotal -> 0 postings
+    let inv3: Invoice = finalize_invoice(
+        103,
+        BASE_NOW,
+        lines,
+        .Some(Discount.FixedMinor(50_000)),
+        tax_825,
+        accts,
+    )?
+    assert inv3.discount_minor == 9_999
+    assert inv3.taxable_base_minor == 0
+    assert inv3.tax_minor == 0
+    assert inv3.total_due_minor == 0
+    assert inv3.postings.len() == 0
+    assert_balanced_invoice(inv3, accts)?
+
+    // PercentBps discount with exact half-up midpoint:
+    // Subtotal = 100, 155 bps -> 100 * 155 / 10000 = 1.55 -> 2; 150 bps -> 1.50 -> 2; 149 bps -> 1.49 -> 1
+    let line_100: [InvoiceLine; 1] = [InvoiceLine { quantity: 1, unit_amount_minor: 100 }]
+    let inv_half_up: Invoice = finalize_invoice(
+        104,
+        BASE_NOW,
+        line_100,
+        .Some(Discount.PercentBps(150)),
+        TaxRateBps.zero(),
+        accts,
+    )?
+    assert inv_half_up.discount_minor == 2
+    assert inv_half_up.taxable_base_minor == 98
+    assert inv_half_up.tax_minor == 0
+    assert inv_half_up.total_due_minor == 98
+    assert inv_half_up.postings.len() == 1
+    assert_balanced_invoice(inv_half_up, accts)?
+
+    let inv_below_half: Invoice = finalize_invoice(
+        105,
+        BASE_NOW,
+        line_100,
+        .Some(Discount.PercentBps(149)),
+        TaxRateBps.new(50)?, // 99 * 50 / 10000 = 0.495 -> 0
+        accts,
+    )?
+    assert inv_below_half.discount_minor == 1
+    assert inv_below_half.taxable_base_minor == 99
+    assert inv_below_half.tax_minor == 0
+    assert inv_below_half.postings.len() == 1
+    assert_balanced_invoice(inv_below_half, accts)?
+
+    // Exact 100% (10_000 bps) discount and 100% tax boundary
+    let inv_100_disc: Invoice = finalize_invoice(
+        106,
+        BASE_NOW,
+        line_100,
+        .Some(Discount.PercentBps(10_000)),
+        TaxRateBps.new(10_000)?,
+        accts,
+    )?
+    assert inv_100_disc.discount_minor == 100
+    assert inv_100_disc.total_due_minor == 0
+    assert inv_100_disc.postings.len() == 0
+    assert_balanced_invoice(inv_100_disc, accts)?
+
+    let inv_100_tax: Invoice = finalize_invoice(
+        107,
+        BASE_NOW,
+        line_100,
+        .None,
+        TaxRateBps.new(10_000)?,
+        accts,
+    )?
+    assert inv_100_tax.tax_minor == 100
+    assert inv_100_tax.total_due_minor == 200
+    assert inv_100_tax.postings.len() == 2
+    assert_balanced_invoice(inv_100_tax, accts)?
+
+    // Empty lines -> clean zero invoice
+    let no_lines: [InvoiceLine; 0] = []
+    let inv_empty: Invoice = finalize_invoice(108, BASE_NOW, no_lines, .None, tax_825, accts)?
+    assert inv_empty.total_due_minor == 0
+    assert inv_empty.postings.len() == 0
+    assert_balanced_invoice(inv_empty, accts)?
+}
+
+test "invoice: validation guards and overflow rejection" {
+    let accts: InvoiceAccounts = standard_accounts()
+    let line_100: [InvoiceLine; 1] = [InvoiceLine { quantity: 1, unit_amount_minor: 100 }]
+
+    // Timestamp, tax bps, discount bps validation
+    assert (try finalize_invoice(1, 0, line_100, .None, TaxRateBps.zero(), accts)) == .Err(Error.InvalidTimestamp)
+    assert (try TaxRateBps.new(10_001)) == .Err(Error.InvalidTaxRateBps)
+    assert (try finalize_invoice(1, BASE_NOW, line_100, .None, TaxRateBps { bps: 10_001 }, accts)) == .Err(Error.InvalidTaxRateBps)
+    assert (try finalize_invoice(1, BASE_NOW, line_100, .Some(Discount.PercentBps(10_001)), TaxRateBps.zero(), accts)) == .Err(Error.InvalidDiscountBps)
+
+    // Account ID validation (zero or duplicate)
+    let bad_accts: [InvoiceAccounts; 6] = [
+        InvoiceAccounts { receivable_account: 0, revenue_account: 4000, tax_payable_account: 2100 },
+        InvoiceAccounts { receivable_account: 1100, revenue_account: 0, tax_payable_account: 2100 },
+        InvoiceAccounts { receivable_account: 1100, revenue_account: 4000, tax_payable_account: 0 },
+        InvoiceAccounts { receivable_account: 1100, revenue_account: 1100, tax_payable_account: 2100 },
+        InvoiceAccounts { receivable_account: 1100, revenue_account: 4000, tax_payable_account: 1100 },
+        InvoiceAccounts { receivable_account: 1100, revenue_account: 4000, tax_payable_account: 4000 },
+    ]
+    for i in 0..bad_accts.len() {
+        assert (try finalize_invoice(1, BASE_NOW, line_100, .None, TaxRateBps.zero(), bad_accts[i])) == .Err(Error.InvalidAccountId)
+    }
+
+    // Line mul overflow, subtotal add overflow, taxable_base + tax overflow, sum_posting_amounts overflow
+    let ovf_line: [InvoiceLine; 1] = [InvoiceLine { quantity: 2, unit_amount_minor: std.u64.MAX }]
+    assert (try finalize_invoice(1, BASE_NOW, ovf_line, .None, TaxRateBps.zero(), accts)) == .Err(Error.ArithmeticOverflow)
+
+    let ovf_sub: [InvoiceLine; 2] = [
+        InvoiceLine { quantity: 1, unit_amount_minor: std.u64.MAX },
+        InvoiceLine { quantity: 1, unit_amount_minor: 1 },
+    ]
+    assert (try finalize_invoice(1, BASE_NOW, ovf_sub, .None, TaxRateBps.zero(), accts)) == .Err(Error.ArithmeticOverflow)
+
+    let ovf_tax: [InvoiceLine; 1] = [InvoiceLine { quantity: 1, unit_amount_minor: std.u64.MAX }]
+    assert (try finalize_invoice(1, BASE_NOW, ovf_tax, .None, TaxRateBps.new(100)?, accts)) == .Err(Error.ArithmeticOverflow)
+
+    let ovf_postings: [AccountingPosting; 2] = [
+        AccountingPosting { debit_account: 1100, credit_account: 4000, amount_minor: std.u64.MAX },
+        AccountingPosting { debit_account: 1100, credit_account: 2100, amount_minor: 1 },
+    ]
+    assert (try sum_posting_amounts(ovf_postings)) == .Err(Error.ArithmeticOverflow)
+}
+
+// =============================================================================
+// 5. Seeded Property Fuzz Test (All Modules, Exact Invariants, Never Traps)
+// =============================================================================
+
+test "seeded fuzz: subscription transitions, proration conservation, metering, and invoice balancing" (seed: u64, mut t: std.Tape) {
+    let accts: InvoiceAccounts = standard_accounts()
+    let policy: DunningPolicy = DunningPolicy {
+        retry_delays_secs: [300, 1_800, 86_400],
+        max_attempts: 4u32,
+        cancel_on_exhaust: true,
+    }
+
+    for _ in 0..16 {
+        // 1. Proration exact conservation & neutrality
+        let total_secs: u64 = 1 + t.pick(365 * DAY_SECS)
+        let elapsed_secs: u64 = t.pick(total_secs + 1)
+        let old_amt: u64 = t.pick(1_000_000_000)
+        let new_amt: u64 = t.pick(1_000_000_000)
+
+        let used_old: u64 = prorate_amount(old_amt, elapsed_secs, total_secs)?
+        let used_new: u64 = prorate_amount(new_amt, elapsed_secs, total_secs)?
+        let pr: ProrationResult = compute_plan_change(old_amt, new_amt, elapsed_secs, total_secs)?
+        assert used_old + pr.unused_credit == old_amt
+        assert used_new + pr.new_charge == new_amt
+        if new_amt >= old_amt {
+            assert !pr.is_credit
+            assert pr.net_due_signed >= 0i64
+        }
+        if new_amt == old_amt {
+            assert pr.net_due_signed == 0i64
+            assert !pr.is_credit
+        }
+
+        // 2. Metering monotonic & overflow-safe across randomized valid 3-tier schedules
+        let b1: u64 = 1 + t.pick(500)
+        let b2: u64 = b1 + 1 + t.pick(500)
+        let p1: u64 = t.pick(1_000)
+        let p2: u64 = t.pick(1_000)
+        let p3: u64 = t.pick(1_000)
+        let f1: u64 = t.pick(5_000)
+        let f2: u64 = t.pick(5_000)
+        let f3: u64 = t.pick(5_000)
+        let tiers: [MeterTier; 3] = [
+            MeterTier { up_to: .Some(b1), unit_price_minor: p1, flat_fee_minor: f1 },
+            MeterTier { up_to: .Some(b2), unit_price_minor: p2, flat_fee_minor: f2 },
+            MeterTier { up_to: .None, unit_price_minor: p3, flat_fee_minor: f3 },
+        ]
+        let units: u64 = t.pick(2_000)
+        let grad_charge: u64 = compute_usage_charge(units, PricingModel.Graduated, tiers)?
+        let vol_charge: u64 = compute_usage_charge(units, PricingModel.Volume, tiers)?
+        // Graduated is non-decreasing when adding 1 more unit
+        let grad_plus1: u64 = compute_usage_charge(units + 1, PricingModel.Graduated, tiers)?
+        assert grad_plus1 >= grad_charge
+
+        // 3. Invoice finalization + exact double-entry conservation
+        let lines: [InvoiceLine; 3] = [
+            InvoiceLine { quantity: 1 + t.pick(20), unit_amount_minor: t.pick(100_000) },
+            InvoiceLine { quantity: 1, unit_amount_minor: grad_charge },
+            InvoiceLine { quantity: 1, unit_amount_minor: vol_charge },
+        ]
+        let disc_kind: u64 = t.pick(3)
+        let discount: Option<Discount> = if disc_kind == 0 {
+            .None
+        } else if disc_kind == 1 {
+            .Some(Discount.FixedMinor(t.pick(500_000)))
+        } else {
+            .Some(Discount.PercentBps(t.pick(10_001)))
+        }
+        let tax_rate: TaxRateBps = TaxRateBps.new(t.pick(10_001))?
+        let inv: Invoice = finalize_invoice(1 + t.pick(1_000_000), BASE_NOW + t.pick(100_000), lines, discount, tax_rate, accts)?
+        assert_balanced_invoice(inv, accts)?
+
+        // 4. Random subscription transition walks preserve terminal Canceled & Paused guards
+        let now: u64 = BASE_NOW + 1 + t.pick(10_000)
+        let sub: Subscription = if t.pick(2) == 0 {
+            Subscription.new_trialing(1, now, 1 + t.pick(7 * DAY_SECS), MONTH_30_SECS)?
+        } else {
+            Subscription.new_active(1, now, MONTH_30_SECS)?
+        }
+        for _ in 0..8 {
+            now += 1 + t.pick(2 * DAY_SECS)
+            let op: u64 = t.pick(6)
+            let prev_status: SubStatus = sub.status
+            let next_res: Result<Subscription, Error> = if op == 0 {
+                try transition_trial_end(sub, now)
+            } else if op == 1 {
+                try record_payment_succeeded(sub, now)
+            } else if op == 2 {
+                try record_payment_failed(sub, policy, now)
+            } else if op == 3 {
+                try pause(sub, now)
+            } else if op == 4 {
+                try resume(sub, now)
+            } else {
+                try cancel(sub, now)
+            }
+            if prev_status == SubStatus.Canceled {
+                assert next_res == .Err(Error.InvalidTransition)
+            }
+            if prev_status == SubStatus.Paused && (op == 1 || op == 2) {
+                assert next_res == .Err(Error.InvalidTransition)
+            }
+            if next_res is .Ok(updated) {
+                sub = updated
+            }
+        }
+    }
+    assert seed <= std.u64.MAX
+}

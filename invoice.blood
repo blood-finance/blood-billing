@@ -1,0 +1,157 @@
+namespace blood_billing
+
+/// Maximum basis points (`10_000` bps = 100.00%).
+pub const MAX_BPS: u64 = 10_000
+
+/// Single integer-priced invoice line item.
+@derive(Copy, Eq, Show)
+pub struct InvoiceLine {
+    pub quantity: u64
+    pub unit_amount_minor: u64
+}
+
+/// Invoice-level discount: either an integer minor-unit deduction (clamped to subtotal)
+/// or a basis-points percentage (`0..=10_000`).
+@derive(Copy, Eq, Show)
+pub enum Discount {
+    FixedMinor(u64)
+    PercentBps(u64)
+}
+
+/// Validated integer tax rate in basis points (`0..=10_000`, where `825` = 8.25%).
+@derive(Copy, Eq, Show)
+pub struct TaxRateBps {
+    pub bps: u64
+}
+
+pub fn TaxRateBps.zero() -> TaxRateBps {
+    TaxRateBps { bps: 0 }
+}
+
+pub fn TaxRateBps.new(bps: u64) -> TaxRateBps fails { Error } {
+    if bps > MAX_BPS {
+        fail Error.InvalidTaxRateBps
+    }
+    TaxRateBps { bps }
+}
+
+/// Balanced double-entry journal posting leg: debits `debit_account` and credits `credit_account`
+/// by `amount_minor` minor currency units.
+@derive(Copy, Eq, Show)
+pub struct AccountingPosting {
+    pub debit_account: u64
+    pub credit_account: u64
+    pub amount_minor: u64
+}
+
+/// Distinct non-zero chart-of-accounts IDs for invoice journal generation.
+@derive(Copy, Eq, Show)
+pub struct InvoiceAccounts {
+    pub receivable_account: u64
+    pub revenue_account: u64
+    pub tax_payable_account: u64
+}
+
+/// Finalized immutable invoice totals and balanced double-entry accounting postings.
+@derive(Eq, Show)
+pub struct Invoice {
+    pub id: u64
+    pub issued_at_unix: u64
+    pub subtotal_minor: u64
+    pub discount_minor: u64
+    pub taxable_base_minor: u64
+    pub tax_minor: u64
+    pub total_due_minor: u64
+    pub postings: Vec<AccountingPosting>
+}
+
+/// Sums the integer minor-unit amounts of all double-entry postings, verifying overflow safety.
+pub fn sum_posting_amounts(postings: [AccountingPosting]) -> u64 fails { Error } {
+    let total: u64 = 0
+    for i in 0..postings.len() {
+        total = total.checked_add(postings[i].amount_minor) catch { _ => fail Error.ArithmeticOverflow }
+    }
+    total
+}
+
+/// Finalizes an invoice from integer line items, optional discount, basis-points tax rate,
+/// and double-entry ledger account IDs.
+///
+/// Guarantees:
+/// - Exact integer subtotal (`sum(quantity * unit_amount_minor)`) with overflow checks
+/// - Discount clamped to subtotal (`discount_minor <= subtotal_minor`)
+/// - Half-up basis-points rounding for `PercentBps` discounts and `TaxRateBps` tax
+/// - Balanced double-entry `AccountingPosting` legs (`receivable` vs `revenue` + `tax_payable`)
+///   satisfying `sum(debits) == sum(credits) == total_due_minor`
+pub fn finalize_invoice(
+    invoice_id: u64,
+    issued_at_unix: u64,
+    lines: [InvoiceLine],
+    discount: Option<Discount>,
+    tax_rate: TaxRateBps,
+    accounts: InvoiceAccounts,
+) -> Invoice fails { Error } {
+    if issued_at_unix == 0 {
+        fail Error.InvalidTimestamp
+    }
+    if tax_rate.bps > MAX_BPS {
+        fail Error.InvalidTaxRateBps
+    }
+    if accounts.receivable_account == 0
+        || accounts.revenue_account == 0
+        || accounts.tax_payable_account == 0
+        || accounts.receivable_account == accounts.revenue_account
+        || accounts.receivable_account == accounts.tax_payable_account
+        || accounts.revenue_account == accounts.tax_payable_account
+    {
+        fail Error.InvalidAccountId
+    }
+
+    let subtotal_minor: u64 = 0
+    for i in 0..lines.len() {
+        let line_total: u64 = checked_mul_u64(lines[i].quantity, lines[i].unit_amount_minor)?
+        subtotal_minor = subtotal_minor.checked_add(line_total) catch { _ => fail Error.ArithmeticOverflow }
+    }
+
+    let discount_minor: u64 = match discount {
+        .None => 0
+        .Some(Discount.FixedMinor(amt)) => std.num.min(amt, subtotal_minor)
+        .Some(Discount.PercentBps(bps)) => {
+            if bps > MAX_BPS {
+                fail Error.InvalidDiscountBps
+            }
+            mul_div_round_half_up_u64(subtotal_minor, bps, MAX_BPS)?
+        }
+    }
+
+    let taxable_base_minor: u64 = subtotal_minor - discount_minor
+    let tax_minor: u64 = mul_div_round_half_up_u64(taxable_base_minor, tax_rate.bps, MAX_BPS)?
+    let total_due_minor: u64 = taxable_base_minor.checked_add(tax_minor) catch { _ => fail Error.ArithmeticOverflow }
+
+    let postings: Vec<AccountingPosting> = Vec.with_capacity(2)
+    if taxable_base_minor > 0 {
+        postings.push(AccountingPosting {
+            debit_account: accounts.receivable_account,
+            credit_account: accounts.revenue_account,
+            amount_minor: taxable_base_minor,
+        })
+    }
+    if tax_minor > 0 {
+        postings.push(AccountingPosting {
+            debit_account: accounts.receivable_account,
+            credit_account: accounts.tax_payable_account,
+            amount_minor: tax_minor,
+        })
+    }
+
+    Invoice {
+        id: invoice_id,
+        issued_at_unix,
+        subtotal_minor,
+        discount_minor,
+        taxable_base_minor,
+        tax_minor,
+        total_due_minor,
+        postings,
+    }
+}

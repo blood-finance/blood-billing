@@ -1,0 +1,75 @@
+namespace blood_billing
+
+/// Benchmarks finalizing a 20-line invoice with percentage discount, half-up bps tax,
+/// and balanced double-entry accounting postings.
+pub fn bench_finalize_invoice_20_lines(mut b: std.perf.Bencher) -> u64 {
+    let lines: Vec<InvoiceLine> = Vec.with_capacity(20)
+    for i in 0..20 {
+        lines.push(InvoiceLine {
+            quantity: i + 1,
+            unit_amount_minor: 1_250 + (i * 175),
+        })
+    }
+    let accounts: InvoiceAccounts = InvoiceAccounts {
+        receivable_account: 1100,
+        revenue_account: 4000,
+        tax_payable_account: 2100,
+    }
+    let tax: TaxRateBps = TaxRateBps { bps: 825 }
+    let discount: Option<Discount> = .Some(Discount.PercentBps(1_000))
+    let total_due_acc: u64 = 0
+    while b.step() {
+        let res: Result<Invoice, Error> = try finalize_invoice(
+            1,
+            1_700_000_000,
+            lines,
+            discount,
+            tax,
+            accounts,
+        )
+        assert res is .Ok(_)
+        if res is .Ok(inv) {
+            total_due_acc = total_due_acc.wrapping_add(inv.total_due_minor)
+        }
+    }
+    total_due_acc.black_box()
+}
+
+/// Benchmarks 100 iterations of mid-period plan-change proration plus graduated & volume usage metering.
+pub fn bench_prorate_and_meter_100(mut b: std.perf.Bencher) -> u64 {
+    let tiers: [MeterTier; 4] = [
+        MeterTier { up_to: .Some(100), unit_price_minor: 25, flat_fee_minor: 500 },
+        MeterTier { up_to: .Some(1_000), unit_price_minor: 20, flat_fee_minor: 0 },
+        MeterTier { up_to: .Some(10_000), unit_price_minor: 15, flat_fee_minor: 0 },
+        MeterTier { up_to: .None, unit_price_minor: 10, flat_fee_minor: 0 },
+    ]
+    let total_period: u64 = 30 * 86_400
+    let acc: u64 = 0
+    while b.step() {
+        for i in 0..100 {
+            let elapsed: u64 = (i + 1) * 25_000
+            let pr: Result<ProrationResult, Error> = try compute_plan_change(
+                9_900,
+                29_900,
+                elapsed,
+                total_period,
+            )
+            assert pr is .Ok(_)
+            if pr is .Ok(r) {
+                acc = acc.wrapping_add(r.new_charge)
+            }
+            let units: u64 = (i + 1) * 150
+            let g: Result<u64, Error> = try compute_usage_charge(units, PricingModel.Graduated, tiers)
+            assert g is .Ok(_)
+            if g is .Ok(v) {
+                acc = acc.wrapping_add(v)
+            }
+            let vol: Result<u64, Error> = try compute_usage_charge(units, PricingModel.Volume, tiers)
+            assert vol is .Ok(_)
+            if vol is .Ok(v) {
+                acc = acc.wrapping_add(v)
+            }
+        }
+    }
+    acc.black_box()
+}
