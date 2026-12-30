@@ -1,6 +1,6 @@
 # Security Policy (`blood-billing`)
 
-> **Pre-Alpha / Unaudited:** `blood-billing` is experimental, built on pre-alpha `anomalyco/blood` (`v0.0.26`), and has not undergone an independent security or financial audit.
+> **Pre-Alpha / Unaudited:** `blood-billing` is experimental, built on pre-alpha `anomalyco/blood` (`v0.0.28`), and has not undergone an independent security or financial audit.
 
 ## Security Scope
 

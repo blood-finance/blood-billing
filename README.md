@@ -2,13 +2,13 @@
 
 **A pure, deterministic, zero-capability (`caps: []`), zero-float recurring billing, 128-bit proration, tiered metering, and double-entry invoicing engine written in [Blood](https://github.com/anomalyco/blood).**
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money billing or accounting without an independent review.
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.28`). Not audited and not intended for production real-money billing or accounting without an independent review.
 
 Every function declares zero production `needs { ... }` host services, takes an explicit `now_unix: u64` clock where time applies, and computes all proration, tiered metering, discounts, taxes, and double-entry accounting postings with exact checked integer arithmetic.
 
 ## Verification & Performance Scorecard
 
-| Axis | Verified Status (`Blood 0.0.26 #26b18274`, `macos-arm64`) |
+| Axis | Verified Status (`Blood 0.0.28 #43475fb3` check/lint/test; fuzz/mutants/benches `0.0.26`, `macos-arm64`) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production `needs {}` host services · explicit `now_unix: u64` · zero floats |
 | **Checks & Sanitizers** | `blood check --all-errors` · `0` lint (`lexicon: true`) · 14/14 VM & `-O3` native · `--guard=underflow` · `--asan` |
