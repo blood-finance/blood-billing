@@ -81,6 +81,7 @@ test "subscription: constructors validate timestamps, periods, and overflow" {
     assert active.next_retry_unix == .None
     assert active.paused_at_unix == .None
     assert active.canceled_at_unix == .None
+    assert active.last_event_unix == BASE_NOW
 
     let trialing: Subscription = Subscription.new_trialing(11, BASE_NOW, 14 * DAY_SECS, MONTH_30_SECS)?
     assert trialing.id == 11
@@ -88,6 +89,7 @@ test "subscription: constructors validate timestamps, periods, and overflow" {
     assert trialing.current_period_start == BASE_NOW
     assert trialing.current_period_end == BASE_NOW + 14 * DAY_SECS
     assert trialing.trial_end_unix == .Some(BASE_NOW + 14 * DAY_SECS)
+    assert trialing.last_event_unix == BASE_NOW
 }
 
 test "subscription: full happy-path lifecycle across all states" {
@@ -144,8 +146,9 @@ test "subscription: full happy-path lifecycle across all states" {
     assert sub6.status == SubStatus.Active
     assert sub6.paused_at_unix == .None
     assert sub6.current_period_start == t_resume
-    assert sub6.current_period_end == t_resume + MONTH_30_SECS
+    assert sub6.current_period_end == t_resume + (MONTH_30_SECS - DAY_SECS)
     assert sub6.dunning_attempts == 0u32
+    assert sub6.last_event_unix == t_resume
 
     let t_cancel: u64 = t_resume + DAY_SECS
     let sub7: Subscription = cancel(sub6, t_cancel)?
@@ -153,6 +156,7 @@ test "subscription: full happy-path lifecycle across all states" {
     assert sub7.canceled_at_unix == .Some(t_cancel)
     assert sub7.next_retry_unix == .None
     assert sub7.paused_at_unix == .None
+    assert sub7.last_event_unix == t_cancel
 }
 
 test "subscription: exhaustive invalid transition matrix and terminal Canceled invariants" {
@@ -160,10 +164,10 @@ test "subscription: exhaustive invalid transition matrix and terminal Canceled i
     let trialing: Subscription = Subscription.new_trialing(1, BASE_NOW, 7 * DAY_SECS, MONTH_30_SECS)?
     let active: Subscription = Subscription.new_active(2, BASE_NOW, MONTH_30_SECS)?
     let past_due: Subscription = record_payment_failed(active, policy, BASE_NOW + MONTH_30_SECS)?
-    let paused: Subscription = pause(past_due, BASE_NOW + MONTH_30_SECS + 10)?
+    let paused: Subscription = pause(active, BASE_NOW + DAY_SECS)?
     let canceled: Subscription = cancel(active, BASE_NOW + 100)?
 
-    let t: u64 = BASE_NOW + 10 * DAY_SECS
+    let t: u64 = BASE_NOW + MONTH_30_SECS + DAY_SECS
 
     // Trialing rejects billing, pause, resume; allows cancel
     assert (try record_payment_succeeded(trialing, t)) == .Err(Error.InvalidTransition)
@@ -178,16 +182,17 @@ test "subscription: exhaustive invalid transition matrix and terminal Canceled i
     assert (try transition_trial_end(active, t)) == .Err(Error.InvalidTransition)
     assert (try resume(active, t)) == .Err(Error.InvalidTransition)
 
-    // PastDue rejects trial_end and resume; allows pause and cancel
+    // PastDue rejects trial_end, pause, and resume; allows cancel
     assert (try transition_trial_end(past_due, t)) == .Err(Error.InvalidTransition)
+    assert (try pause(past_due, t)) == .Err(Error.InvalidTransition)
     assert (try resume(past_due, t)) == .Err(Error.InvalidTransition)
-    assert paused.status == SubStatus.Paused
-    assert paused.dunning_attempts == 1u32
-    assert paused.next_retry_unix == .None
     let canceled_pd: Subscription = cancel(past_due, t)?
     assert canceled_pd.status == SubStatus.Canceled
 
     // Paused rejects trial_end, payment_succeeded, payment_failed, pause; allows cancel
+    assert paused.status == SubStatus.Paused
+    assert paused.dunning_attempts == 0u32
+    assert paused.next_retry_unix == .None
     assert (try transition_trial_end(paused, t)) == .Err(Error.InvalidTransition)
     assert (try record_payment_succeeded(paused, t)) == .Err(Error.InvalidTransition)
     assert (try record_payment_failed(paused, policy, t)) == .Err(Error.InvalidTransition)
@@ -204,13 +209,28 @@ test "subscription: exhaustive invalid transition matrix and terminal Canceled i
     assert (try resume(canceled, t)) == .Err(Error.InvalidTransition)
     assert (try cancel(canceled, t)) == .Err(Error.InvalidTransition)
 
-    // Zero timestamp rejected on every transition
+    // Zero timestamp rejected on every transition (including when last_event_unix == 0)
     assert (try transition_trial_end(trialing, 0)) == .Err(Error.InvalidTimestamp)
     assert (try record_payment_succeeded(active, 0)) == .Err(Error.InvalidTimestamp)
     assert (try record_payment_failed(active, policy, 0)) == .Err(Error.InvalidTimestamp)
     assert (try pause(active, 0)) == .Err(Error.InvalidTimestamp)
     assert (try resume(paused, 0)) == .Err(Error.InvalidTimestamp)
     assert (try cancel(active, 0)) == .Err(Error.InvalidTimestamp)
+
+    let zero_last_event: Subscription = Subscription {
+        id: 97,
+        status: SubStatus.Active,
+        current_period_start: 1,
+        current_period_end: 100,
+        period_secs: 99,
+        trial_end_unix: .None,
+        dunning_attempts: 0u32,
+        next_retry_unix: .None,
+        paused_at_unix: .None,
+        canceled_at_unix: .None,
+        last_event_unix: 0,
+    }
+    assert (try cancel(zero_last_event, 0)) == .Err(Error.InvalidTimestamp)
 
     // Defensive checks on malformed Subscription structs and timestamp overflow
     let active_with_trial_ts: Subscription = Subscription {
@@ -224,6 +244,7 @@ test "subscription: exhaustive invalid transition matrix and terminal Canceled i
         next_retry_unix: .None,
         paused_at_unix: .None,
         canceled_at_unix: .None,
+        last_event_unix: BASE_NOW,
     }
     assert (try transition_trial_end(active_with_trial_ts, BASE_NOW + 10)) == .Err(Error.InvalidTransition)
 
@@ -238,8 +259,39 @@ test "subscription: exhaustive invalid transition matrix and terminal Canceled i
         next_retry_unix: .None,
         paused_at_unix: .None,
         canceled_at_unix: .None,
+        last_event_unix: BASE_NOW,
     }
     assert (try transition_trial_end(bad_trial_none, t)) == .Err(Error.InvalidTransition)
+
+    let active_with_paused_ts: Subscription = Subscription {
+        id: 98,
+        status: SubStatus.Active,
+        current_period_start: BASE_NOW,
+        current_period_end: BASE_NOW + MONTH_30_SECS,
+        period_secs: MONTH_30_SECS,
+        trial_end_unix: .None,
+        dunning_attempts: 0u32,
+        next_retry_unix: .None,
+        paused_at_unix: .Some(BASE_NOW),
+        canceled_at_unix: .None,
+        last_event_unix: BASE_NOW,
+    }
+    assert (try resume(active_with_paused_ts, BASE_NOW + 10)) == .Err(Error.InvalidTransition)
+
+    let bad_paused_none: Subscription = Subscription {
+        id: 99,
+        status: SubStatus.Paused,
+        current_period_start: BASE_NOW,
+        current_period_end: BASE_NOW + 10,
+        period_secs: MONTH_30_SECS,
+        trial_end_unix: .None,
+        dunning_attempts: 0u32,
+        next_retry_unix: .None,
+        paused_at_unix: .None,
+        canceled_at_unix: .None,
+        last_event_unix: BASE_NOW,
+    }
+    assert (try resume(bad_paused_none, t)) == .Err(Error.InvalidTransition)
 
     let zero_period_trial: Subscription = Subscription {
         id: 99,
@@ -252,6 +304,7 @@ test "subscription: exhaustive invalid transition matrix and terminal Canceled i
         next_retry_unix: .None,
         paused_at_unix: .None,
         canceled_at_unix: .None,
+        last_event_unix: BASE_NOW,
     }
     assert (try transition_trial_end(zero_period_trial, BASE_NOW + 10)) == .Err(Error.InvalidPeriod)
 
@@ -266,6 +319,7 @@ test "subscription: exhaustive invalid transition matrix and terminal Canceled i
         next_retry_unix: .None,
         paused_at_unix: .None,
         canceled_at_unix: .None,
+        last_event_unix: BASE_NOW,
     }
     assert (try record_payment_succeeded(zero_period_active, t)) == .Err(Error.InvalidPeriod)
 
@@ -280,6 +334,7 @@ test "subscription: exhaustive invalid transition matrix and terminal Canceled i
         next_retry_unix: .None,
         paused_at_unix: .Some(BASE_NOW),
         canceled_at_unix: .None,
+        last_event_unix: BASE_NOW,
     }
     assert (try resume(zero_period_paused, t)) == .Err(Error.InvalidPeriod)
 
@@ -375,8 +430,137 @@ test "subscription: dunning schedule clamping, exhaustion to Canceled vs PastDue
         next_retry_unix: .None,
         paused_at_unix: .None,
         canceled_at_unix: .None,
+        last_event_unix: BASE_NOW,
     }
     assert (try record_payment_failed(max_dunning, keep_policy, BASE_NOW + 10)) == .Err(Error.ArithmeticOverflow)
+}
+
+test "subscription: pause rejects PastDue and resume conserves remaining period without free extension" {
+    let policy: DunningPolicy = standard_policy(3u32, true)
+    let active: Subscription = Subscription.new_active(100, 1_000, 100)?
+    assert active.current_period_end == 1_100
+
+    // PastDue cannot be paused (prevents dunning wipe via pause -> resume)
+    let past_due: Subscription = record_payment_failed(active, policy, 1_100)?
+    assert past_due.status == SubStatus.PastDue
+    assert (try pause(past_due, 1_110)) == .Err(Error.InvalidTransition)
+
+    // Active paused 10s before period end -> resumed 500s later gets ONLY 10s remaining
+    let paused_10s: Subscription = pause(active, 1_090)?
+    assert paused_10s.status == SubStatus.Paused
+    assert paused_10s.paused_at_unix == .Some(1_090)
+    assert paused_10s.last_event_unix == 1_090
+
+    // Resume with stale timestamp before pause is rejected
+    assert (try resume(paused_10s, 1_089)) == .Err(Error.InvalidTimestamp)
+
+    // Same-second resume (now_unix == last_event_unix) succeeds and keeps exact 10s remaining
+    let resumed_same: Subscription = resume(paused_10s, 1_090)?
+    assert resumed_same.current_period_start == 1_090
+    assert resumed_same.current_period_end == 1_100
+
+    let resumed_later: Subscription = resume(paused_10s, 1_590)?
+    assert resumed_later.status == SubStatus.Active
+    assert resumed_later.paused_at_unix == .None
+    assert resumed_later.current_period_start == 1_590
+    assert resumed_later.current_period_end == 1_600
+    assert resumed_later.last_event_unix == 1_590
+
+    // Repeated pause 1s before period end -> resume 10_000s later gives ONLY 1s remaining
+    let paused_1s: Subscription = pause(resumed_later, 1_599)?
+    let resumed_1s: Subscription = resume(paused_1s, 11_599)?
+    assert resumed_1s.current_period_start == 11_599
+    assert resumed_1s.current_period_end == 11_600
+
+    // Pause at or past period end -> 0 remaining seconds (never underflows or grants free time)
+    let paused_at_end: Subscription = pause(resumed_1s, 11_600)?
+    let resumed_at_end: Subscription = resume(paused_at_end, 12_000)?
+    assert resumed_at_end.current_period_start == 12_000
+    assert resumed_at_end.current_period_end == 12_000
+
+    let paused_past_end: Subscription = pause(resumed_1s, 12_500)?
+    let resumed_past_end: Subscription = resume(paused_past_end, 13_000)?
+    assert resumed_past_end.current_period_start == 13_000
+    assert resumed_past_end.current_period_end == 13_000
+
+    // Resume never resets dunning_attempts even on a manually constructed struct
+    let manual_paused_dunning: Subscription = Subscription {
+        id: 101,
+        status: SubStatus.Paused,
+        current_period_start: 1_000,
+        current_period_end: 1_100,
+        period_secs: 100,
+        trial_end_unix: .None,
+        dunning_attempts: 2u32,
+        next_retry_unix: .None,
+        paused_at_unix: .Some(1_050),
+        canceled_at_unix: .None,
+        last_event_unix: 1_050,
+    }
+    let resumed_manual: Subscription = resume(manual_paused_dunning, 2_000)?
+    assert resumed_manual.dunning_attempts == 2u32
+    assert resumed_manual.current_period_end == 2_050
+}
+
+test "subscription: monotonic last_event_unix rejects stale out-of-order replays" {
+    let policy: DunningPolicy = standard_policy(3u32, true)
+    let sub0: Subscription = Subscription.new_active(200, 1_000, 1_000)?
+    let sub1: Subscription = record_payment_succeeded(sub0, 1_100)?
+    assert sub1.status == SubStatus.Active
+    assert sub1.last_event_unix == 1_100
+
+    let sub2: Subscription = record_payment_failed(sub1, policy, 1_200)?
+    assert sub2.status == SubStatus.PastDue
+    assert sub2.dunning_attempts == 1u32
+    assert sub2.last_event_unix == 1_200
+
+    // Replaying older success at 1100 after failure at 1200 is rejected; sub2 stays PastDue
+    assert (try record_payment_succeeded(sub2, 1_100)) == .Err(Error.InvalidTimestamp)
+    assert sub2.status == SubStatus.PastDue
+    assert sub2.dunning_attempts == 1u32
+
+    // Stale timestamps rejected across every other transition
+    let trialing: Subscription = Subscription.new_trialing(201, 1_000, 500, 1_000)?
+    assert (try transition_trial_end(trialing, 999)) == .Err(Error.InvalidTimestamp)
+    assert (try record_payment_failed(sub1, policy, 1_099)) == .Err(Error.InvalidTimestamp)
+    assert (try pause(sub1, 1_099)) == .Err(Error.InvalidTimestamp)
+    assert (try cancel(sub2, 1_199)) == .Err(Error.InvalidTimestamp)
+
+    // Non-decreasing exact boundary (now_unix == last_event_unix) is accepted
+    let canceled_same_ts: Subscription = cancel(sub2, 1_200)?
+    assert canceled_same_ts.status == SubStatus.Canceled
+    assert canceled_same_ts.canceled_at_unix == .Some(1_200)
+    assert canceled_same_ts.last_event_unix == 1_200
+}
+
+test "subscription: PastDue retry window blocks premature duplicate failure cancellation" {
+    let policy: DunningPolicy = DunningPolicy {
+        retry_delays_secs: [3_600],
+        max_attempts: 2u32,
+        cancel_on_exhaust: true,
+    }
+    let sub0: Subscription = Subscription.new_active(300, 100, 1_000)?
+
+    // First failure at 200 schedules retry at 3800
+    let sub1: Subscription = record_payment_failed(sub0, policy, 200)?
+    assert sub1.status == SubStatus.PastDue
+    assert sub1.dunning_attempts == 1u32
+    assert sub1.next_retry_unix == .Some(3_800)
+    assert sub1.last_event_unix == 200
+
+    // Duplicate delivery at 200 and premature delivery at 3799 are rejected with RetryNotDue
+    assert (try record_payment_failed(sub1, policy, 200)) == .Err(Error.RetryNotDue)
+    assert (try record_payment_failed(sub1, policy, 3_799)) == .Err(Error.RetryNotDue)
+    assert sub1.status == SubStatus.PastDue
+    assert sub1.dunning_attempts == 1u32
+
+    // Failure at exact retry window 3800 exhausts max_attempts=2 and cancels
+    let sub2: Subscription = record_payment_failed(sub1, policy, 3_800)?
+    assert sub2.status == SubStatus.Canceled
+    assert sub2.dunning_attempts == 2u32
+    assert sub2.next_retry_unix == .None
+    assert sub2.canceled_at_unix == .Some(3_800)
+    assert sub2.last_event_unix == 3_800
 }
 
 // =============================================================================
@@ -912,7 +1096,23 @@ test "seeded fuzz: subscription transitions, proration conservation, metering, a
             if prev_status == SubStatus.Paused && (op == 1 || op == 2) {
                 assert next_res == .Err(Error.InvalidTransition)
             }
+            if prev_status == SubStatus.PastDue && op == 3 {
+                assert next_res == .Err(Error.InvalidTransition)
+            }
+            if prev_status == SubStatus.PastDue && op == 2 {
+                if sub.next_retry_unix is .Some(retry_at) {
+                    if now < retry_at {
+                        assert next_res == .Err(Error.RetryNotDue)
+                    }
+                }
+            }
             if next_res is .Ok(updated) {
+                assert updated.last_event_unix == now
+                if prev_status == SubStatus.Paused && op == 4 {
+                    if sub.paused_at_unix is .Some(pa) {
+                        assert updated.current_period_end == now + sub.current_period_end.saturating_sub(pa)
+                    }
+                }
                 sub = updated
             }
         }

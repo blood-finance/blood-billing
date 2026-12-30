@@ -7,6 +7,7 @@ pub enum Error {
     InvalidPeriod
     InvalidTransition
     TrialNotEnded
+    RetryNotDue
     InvalidDunningPolicy
     ElapsedExceedsPeriod
     EmptyTiers
@@ -50,6 +51,14 @@ pub struct Subscription {
     pub next_retry_unix: Option<u64>
     pub paused_at_unix: Option<u64>
     pub canceled_at_unix: Option<u64>
+    pub last_event_unix: u64
+}
+
+/// Validates that `now_unix` is non-zero and does not move backwards relative to `sub.last_event_unix`.
+priv fn validate_event_timestamp(sub: Subscription, now_unix: u64) fails { Error } {
+    if now_unix == 0 || now_unix < sub.last_event_unix {
+        fail Error.InvalidTimestamp
+    }
 }
 
 /// Validates a `DunningPolicy`: requires `max_attempts > 0`, at least one retry delay,
@@ -85,6 +94,7 @@ pub fn Subscription.new_active(id: u64, now_unix: u64, period_secs: u64) -> Subs
         next_retry_unix: .None,
         paused_at_unix: .None,
         canceled_at_unix: .None,
+        last_event_unix: now_unix,
     }
 }
 
@@ -114,14 +124,13 @@ pub fn Subscription.new_trialing(
         next_retry_unix: .None,
         paused_at_unix: .None,
         canceled_at_unix: .None,
+        last_event_unix: now_unix,
     }
 }
 
 /// Transitions a `Trialing` subscription into `Active` once `now_unix >= trial_end_unix`.
 pub fn transition_trial_end(sub: Subscription, now_unix: u64) -> Subscription fails { Error } {
-    if now_unix == 0 {
-        fail Error.InvalidTimestamp
-    }
+    validate_event_timestamp(sub, now_unix)?
     if sub.status != SubStatus.Trialing {
         fail Error.InvalidTransition
     }
@@ -144,6 +153,7 @@ pub fn transition_trial_end(sub: Subscription, now_unix: u64) -> Subscription fa
         next_retry_unix: .None,
         paused_at_unix: .None,
         canceled_at_unix: .None,
+        last_event_unix: now_unix,
     }
 }
 
@@ -151,9 +161,7 @@ pub fn transition_trial_end(sub: Subscription, now_unix: u64) -> Subscription fa
 /// advancing the billing period and resetting dunning state.
 /// Rejects `Trialing`, `Paused` (must resume first), and terminal `Canceled`.
 pub fn record_payment_succeeded(sub: Subscription, now_unix: u64) -> Subscription fails { Error } {
-    if now_unix == 0 {
-        fail Error.InvalidTimestamp
-    }
+    validate_event_timestamp(sub, now_unix)?
     if sub.status != SubStatus.Active && sub.status != SubStatus.PastDue {
         fail Error.InvalidTransition
     }
@@ -172,24 +180,31 @@ pub fn record_payment_succeeded(sub: Subscription, now_unix: u64) -> Subscriptio
         next_retry_unix: .None,
         paused_at_unix: .None,
         canceled_at_unix: .None,
+        last_event_unix: now_unix,
     }
 }
 
 /// Records a failed billing attempt for an `Active` or `PastDue` subscription,
 /// deterministically computing `next_retry_unix` from `policy` or exhausting dunning
 /// (transitioning to terminal `Canceled` when `policy.cancel_on_exhaust` is true).
+/// Rejects premature retries before `next_retry_unix` with `Error.RetryNotDue`.
 pub fn record_payment_failed(
     sub: Subscription,
     policy: DunningPolicy,
     now_unix: u64,
 ) -> Subscription fails { Error } {
-    if now_unix == 0 {
-        fail Error.InvalidTimestamp
-    }
+    validate_event_timestamp(sub, now_unix)?
     if sub.status != SubStatus.Active && sub.status != SubStatus.PastDue {
         fail Error.InvalidTransition
     }
     validate_dunning_policy(policy)?
+    if sub.status == SubStatus.PastDue {
+        if sub.next_retry_unix is .Some(retry_at) {
+            if now_unix < retry_at {
+                fail Error.RetryNotDue
+            }
+        }
+    }
     let attempts: u32 = sub.dunning_attempts.checked_add(1u32) catch { _ => fail Error.ArithmeticOverflow }
     if attempts >= policy.max_attempts {
         if policy.cancel_on_exhaust {
@@ -204,6 +219,7 @@ pub fn record_payment_failed(
                 next_retry_unix: .None,
                 paused_at_unix: .None,
                 canceled_at_unix: .Some(now_unix),
+                last_event_unix: now_unix,
             }
         }
         return Subscription {
@@ -217,6 +233,7 @@ pub fn record_payment_failed(
             next_retry_unix: .None,
             paused_at_unix: .None,
             canceled_at_unix: .None,
+            last_event_unix: now_unix,
         }
     }
     let idx: u64 = (attempts - 1u32).to_u64()
@@ -235,16 +252,16 @@ pub fn record_payment_failed(
         next_retry_unix: .Some(retry_at),
         paused_at_unix: .None,
         canceled_at_unix: .None,
+        last_event_unix: now_unix,
     }
 }
 
-/// Pauses an `Active` or `PastDue` subscription, clearing any scheduled retry timer.
-/// Rejects `Trialing`, already `Paused`, and terminal `Canceled`.
+/// Pauses an `Active` subscription, recording `paused_at_unix` so `resume` conserves
+/// only the remaining paid period.
+/// Rejects `Trialing`, `PastDue`, already `Paused`, and terminal `Canceled`.
 pub fn pause(sub: Subscription, now_unix: u64) -> Subscription fails { Error } {
-    if now_unix == 0 {
-        fail Error.InvalidTimestamp
-    }
-    if sub.status != SubStatus.Active && sub.status != SubStatus.PastDue {
+    validate_event_timestamp(sub, now_unix)?
+    if sub.status != SubStatus.Active {
         fail Error.InvalidTransition
     }
     Subscription {
@@ -258,21 +275,24 @@ pub fn pause(sub: Subscription, now_unix: u64) -> Subscription fails { Error } {
         next_retry_unix: .None,
         paused_at_unix: .Some(now_unix),
         canceled_at_unix: .None,
+        last_event_unix: now_unix,
     }
 }
 
-/// Resumes a `Paused` subscription into `Active`, starting a fresh billing period at `now_unix`.
+/// Resumes a `Paused` subscription into `Active`, conserving only the remaining period
+/// from `paused_at_unix` (`current_period_end = now_unix + remaining_secs`) without
+/// granting a free full period or resetting dunning state.
 pub fn resume(sub: Subscription, now_unix: u64) -> Subscription fails { Error } {
-    if now_unix == 0 {
-        fail Error.InvalidTimestamp
-    }
+    validate_event_timestamp(sub, now_unix)?
     if sub.status != SubStatus.Paused {
         fail Error.InvalidTransition
     }
+    let paused_at: u64 = sub.paused_at_unix ?? fail Error.InvalidTransition
     if sub.period_secs == 0 {
         fail Error.InvalidPeriod
     }
-    let next_end: u64 = now_unix.checked_add(sub.period_secs) catch { _ => fail Error.ArithmeticOverflow }
+    let remaining_secs: u64 = sub.current_period_end.saturating_sub(paused_at)
+    let next_end: u64 = now_unix.checked_add(remaining_secs) catch { _ => fail Error.ArithmeticOverflow }
     Subscription {
         id: sub.id,
         status: SubStatus.Active,
@@ -280,18 +300,17 @@ pub fn resume(sub: Subscription, now_unix: u64) -> Subscription fails { Error } 
         current_period_end: next_end,
         period_secs: sub.period_secs,
         trial_end_unix: .None,
-        dunning_attempts: 0u32,
+        dunning_attempts: sub.dunning_attempts,
         next_retry_unix: .None,
         paused_at_unix: .None,
         canceled_at_unix: .None,
+        last_event_unix: now_unix,
     }
 }
 
 /// Permanently cancels a non-canceled subscription. `Canceled` is terminal and rejects re-cancellation.
 pub fn cancel(sub: Subscription, now_unix: u64) -> Subscription fails { Error } {
-    if now_unix == 0 {
-        fail Error.InvalidTimestamp
-    }
+    validate_event_timestamp(sub, now_unix)?
     if sub.status == SubStatus.Canceled {
         fail Error.InvalidTransition
     }
@@ -306,5 +325,6 @@ pub fn cancel(sub: Subscription, now_unix: u64) -> Subscription fails { Error } 
         next_retry_unix: .None,
         paused_at_unix: .None,
         canceled_at_unix: .Some(now_unix),
+        last_event_unix: now_unix,
     }
 }

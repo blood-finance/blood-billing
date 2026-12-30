@@ -11,16 +11,16 @@ Every function declares zero production `needs { ... }` host services, takes an 
 | Axis | Verified Status (`Blood 0.0.26 #26b18274`, `macos-arm64`) |
 | :--- | :--- |
 | **Capability Isolation** | `caps: []` · zero production `needs {}` host services · explicit `now_unix: u64` · zero floats |
-| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint (`lexicon: true`) · 11/11 VM & `-O3` native · `--guard=underflow` · `--asan` |
-| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (1,410 cases, 34 corpus, **503 edges** observed) |
-| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **100.00%** (109/109 viable killed, **0 unviable**, 0 survived, 0 timeouts) |
-| **Native `-O3` Speed** | `bench_finalize_invoice_20_lines`: **138.7 ns/iter** (~7.21M/s) · `bench_prorate_and_meter_100`: **11.71 µs/iter** (300 ops/iter) |
+| **Checks & Sanitizers** | `blood check --all-errors` · `0` lint (`lexicon: true`) · 14/14 VM & `-O3` native · `--guard=underflow` · `--asan` |
+| **Timed VM Fuzzing** | `blood test --fuzz 5s` — **0 failures** (1,359 cases, 39 corpus, **549 edges** observed) |
+| **Mutation Testing** | [`blood-mutants`](https://github.com/jackrdye/blood-mutants) unfiltered: **100.00%** (102/102 viable killed, **0 unviable**, 0 survived, 0 timeouts) |
+| **Native `-O3` Speed** | `bench_finalize_invoice_20_lines`: **137.6 ns/iter** (~7.27M/s) · `bench_prorate_and_meter_100`: **11.57 µs/iter** (300 ops/iter) |
 
 ## Features (`v0.1.0`)
 
 - **Subscription State Machine & Dunning (`subscription.blood`):**
-  - `SubStatus` (`Trialing`, `Active`, `PastDue`, `Paused`, `Canceled`), `Subscription`, and `DunningPolicy { retry_delays_secs, max_attempts, cancel_on_exhaust }`.
-  - Pure explicit-clock transitions (`transition_trial_end`, `record_payment_succeeded`, `record_payment_failed`, `pause`, `resume`, `cancel`) enforcing strict guards (`Canceled` is strictly terminal; `Paused` rejects payment events until `resume`; `now_unix == 0` rejected everywhere) and deterministic `next_retry_unix` scheduling with exhaustion handling.
+  - `SubStatus` (`Trialing`, `Active`, `PastDue`, `Paused`, `Canceled`), `Subscription` (tracking `last_event_unix` and `paused_at_unix`), and `DunningPolicy { retry_delays_secs, max_attempts, cancel_on_exhaust }`.
+  - Pure explicit-clock transitions (`transition_trial_end`, `record_payment_succeeded`, `record_payment_failed`, `pause`, `resume`, `cancel`) enforcing strict guards (`Canceled` is strictly terminal; `pause` accepts only `Active` and `resume` conserves only the remaining pre-pause period without resetting dunning; `Paused` rejects payment events until `resume`; monotonic `last_event_unix` rejects `now_unix == 0` and stale out-of-order replays) and deterministic `next_retry_unix` scheduling with `RetryNotDue` retry-window gating and exhaustion handling.
 - **Exact 128-bit Widening Proration (`proration.blood`):**
   - `prorate_amount(period_amount, elapsed_secs, total_period_secs)` via checked 128-bit widening division (`std.u64.mul_hi`), handling full 64-bit divisors without intermediate overflow or underflow while rejecting `total_period_secs == 0` and `elapsed_secs > total_period_secs`.
   - `compute_plan_change(old_amount, new_amount, elapsed_secs, total_period_secs) -> ProrationResult { unused_credit, new_charge, net_due_signed, is_credit }` guaranteeing exact conservation (`used + unused_credit == old_amount`) and same-plan neutrality across every denominator.
@@ -95,8 +95,8 @@ blood bench --samples 10 --min-ms 150
 
 | Benchmark | Sampled Median (`-O3`) | p95 | Peak RSS | Notes |
 | :--- | ---: | ---: | ---: | :--- |
-| `blood_billing.bench_finalize_invoice_20_lines` | **138.7 ns/iter** | 141.9 ns/iter | 1.7 MiB | 20-line invoice + 10% bps discount + 8.25% half-up tax + balanced double-entry postings (~7.21M/s) |
-| `blood_billing.bench_prorate_and_meter_100` | **11,709 ns/iter** | 11,956 ns/iter | 1.7 MiB | 100× mid-period plan changes (128-bit widening) + 100× 4-tier graduated + 100× 4-tier volume metering |
+| `blood_billing.bench_finalize_invoice_20_lines` | **137.6 ns/iter** | 138.3 ns/iter | 1.7 MiB | 20-line invoice + 10% bps discount + 8.25% half-up tax + balanced double-entry postings (~7.27M/s) |
+| `blood_billing.bench_prorate_and_meter_100` | **11,565 ns/iter** | 11,707 ns/iter | 1.7 MiB | 100× mid-period plan changes (128-bit widening) + 100× 4-tier graduated + 100× 4-tier volume metering |
 
 ## Contributing & Security
 
