@@ -1,8 +1,8 @@
 # `blood-billing`
 
-> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money billing or accounting without an independent review.
+**A pure, deterministic, zero-capability (`caps: []`), zero-float recurring billing, 128-bit proration, tiered metering, and double-entry invoicing engine written in [Blood](https://github.com/anomalyco/blood).**
 
-**`blood-billing`** is a pure, deterministic, zero-capability (`caps: []`), zero-float recurring billing engine written in [Blood](https://github.com/anomalyco/blood).
+> **Experimental / Pre-Alpha — Unaudited:** Built on pre-alpha `anomalyco/blood` (`v0.0.26`). Not audited and not intended for production real-money billing or accounting without an independent review.
 
 Every function declares zero production `needs { ... }` host services, takes an explicit `now_unix: u64` clock where time applies, and computes all proration, tiered metering, discounts, taxes, and double-entry accounting postings with exact checked integer arithmetic.
 
@@ -77,6 +77,8 @@ pub fn bill_upgrade_invoice(now_unix: u64) -> blood_billing.Invoice fails { bloo
     )
 }
 ```
+
+> Star `blood-billing` to keep explicit-clock dunning, exact 128-bit proration, and balanced invoice postings handy.
 
 ## Verification & Benchmarks
 
